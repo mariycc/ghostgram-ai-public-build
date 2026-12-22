@@ -13,7 +13,7 @@ diff --git a/Ghostgram/Features/Messages/Sources/Assistant/GGAssistantCore.swift
 new file mode 100644
 --- /dev/null
 +++ b/Ghostgram/Features/Messages/Sources/Assistant/GGAssistantCore.swift
-@@ -0,0 +1,164 @@
+@@ -0,0 +1,170 @@
 +import Foundation
 +#if canImport(FoundationNetworking)
 +import FoundationNetworking
@@ -96,7 +96,7 @@ new file mode 100644
 +}
 +
 +enum GGServiceError: String, LocalizedError {
-+    case key = "Проверьте ключ OpenRouter в настройках помощника."
++    case key = "Проверьте ключ выбранного сервиса в настройках помощника."
 +    case limit = "Бесплатный лимит исчерпан или сервис занят. Попробуйте позже. Платные модели не подключаются."
 +    case unavailable = "Нет доступной бесплатной модели с выбранными ограничениями. Попробуйте позже."
 +    case network = "Не удалось получить ответ. Проверьте подключение и повторите запрос."
@@ -110,26 +110,32 @@ new file mode 100644
 +    static let automatic = "openrouter/free"
 +    private static let storageKey = "GGAssistantOpenRouterModel"
 +    static var selected: String { UserDefaults.standard.string(forKey: storageKey) ?? automatic }
++    static func google(_ id: String) -> Bool {
++        id.count <= 200 && id.range(of: #"^gemini-[A-Za-z0-9.-]+$"#, options: .regularExpression) != nil
++    }
 +    static func valid(_ id: String) -> Bool {
-+        id.range(of: #"^[A-Za-z0-9_~.-]+/[A-Za-z0-9_~.:-]+$"#, options: .regularExpression) != nil && id.count <= 200
++        if google(id) { return true }
++        return id.range(of: #"^[A-Za-z0-9_~.-]+/[A-Za-z0-9_~.:-]+$"#, options: .regularExpression) != nil && id.count <= 200
 +    }
 +    static func free(_ id: String) -> Bool { id == automatic || id.hasSuffix(":free") }
 +    static func save(_ id: String) { UserDefaults.standard.set(id, forKey: storageKey) }
 +}
 +
 +enum GGRequests {
-+    static func chat(_ text: String, key: String) throws -> URLRequest {
++    static func chat(_ text: String, key: String, model: String = GGAssistantModel.selected) throws -> URLRequest {
 +        guard !key.isEmpty, !key.contains(where: { $0.isWhitespace || $0.isNewline }) else { throw GGServiceError.key }
-+        guard !text.isEmpty, let url = URL(string: "https://openrouter.ai/api/v1/chat/completions") else { throw GGServiceError.response }
++        let google = GGAssistantModel.google(model)
++        let endpoint = google ? "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions" : "https://openrouter.ai/api/v1/chat/completions"
++        guard !text.isEmpty, let url = URL(string: endpoint) else { throw GGServiceError.response }
 +        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 50)
 +        req.httpMethod = "POST"
 +        req.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
 +        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-+        let body: [String: Any] = [
-+            "model": GGAssistantModel.selected, "max_tokens": 1152,
-+            "provider": ["data_collection": "deny"],
++        var body: [String: Any] = [
++            "model": model, "max_tokens": 1152,
 +            "messages": [["role": "system", "content": GGPrompt.system], ["role": "user", "content": text]]
 +        ]
++        if !google { body["provider"] = ["data_collection": "deny"] }
 +        req.httpBody = try JSONSerialization.data(withJSONObject: body)
 +        return req
 +    }
@@ -498,7 +504,7 @@ diff --git a/Ghostgram/Features/Messages/Sources/Assistant/GGAssistantService.sw
 new file mode 100644
 --- /dev/null
 +++ b/Ghostgram/Features/Messages/Sources/Assistant/GGAssistantService.swift
-@@ -0,0 +1,105 @@
+@@ -0,0 +1,107 @@
 +import Foundation
 +import Security
 +#if canImport(FoundationModels)
@@ -506,14 +512,14 @@ new file mode 100644
 +#endif
 +
 +enum GGAssistantKey {
-+    private static var query: [String: Any] {
++    private static func query(google: Bool) -> [String: Any] {
 +        [kSecClass as String: kSecClassGenericPassword,
 +         kSecAttrService as String: (Bundle.main.bundleIdentifier ?? "ghostgram") + ".assistant.v1",
-+         kSecAttrAccount as String: "openrouter-free"]
++         kSecAttrAccount as String: google ? "google-gemini" : "openrouter-free"]
 +    }
 +
-+    static func read() -> String {
-+        var match = query
++    static func read(google: Bool = GGAssistantModel.google(GGAssistantModel.selected)) -> String {
++        var match = query(google: google)
 +        match[kSecReturnData as String] = true
 +        var value: CFTypeRef?
 +        guard SecItemCopyMatching(match as CFDictionary, &value) == errSecSuccess,
@@ -521,13 +527,14 @@ new file mode 100644
 +        return String(data: data, encoding: .utf8) ?? ""
 +    }
 +
-+    static func save(_ token: String) throws {
++    static func save(_ token: String, google: Bool = GGAssistantModel.google(GGAssistantModel.selected)) throws {
++        let query = Self.query(google: google)
 +        if token.isEmpty {
 +            let result = SecItemDelete(query as CFDictionary)
 +            guard result == errSecSuccess || result == errSecItemNotFound else { throw GGServiceError.vault }
 +            return
 +        }
-+        guard token.hasPrefix("sk-or-"), token.count > 15, token.count < 512,
++        guard (google ? !token.hasPrefix("sk-or-") : token.hasPrefix("sk-or-")), token.count > 15, token.count < 512,
 +              token.utf8.allSatisfy({ $0 >= 33 && $0 < 127 }) else { throw GGServiceError.key }
 +        let values: [String: Any] = [kSecValueData as String: Data(token.utf8),
 +                                     kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly]
@@ -590,7 +597,8 @@ new file mode 100644
 +            throw GGServiceError.local
 +        }
 +        try Task.checkCancellation()
-+        let req = try GGRequests.chat(prompt, key: GGAssistantKey.read())
++        let model = GGAssistantModel.selected
++        let req = try GGRequests.chat(prompt, key: GGAssistantKey.read(google: GGAssistantModel.google(model)), model: model)
 +        let (data, status) = try await perform(req)
 +        return try GGRequests.reply(data, status: status)
 +    }
@@ -608,7 +616,7 @@ diff --git a/Ghostgram/Features/Messages/Sources/Assistant/GGAssistantViewContro
 new file mode 100644
 --- /dev/null
 +++ b/Ghostgram/Features/Messages/Sources/Assistant/GGAssistantViewController.swift
-@@ -0,0 +1,401 @@
+@@ -0,0 +1,405 @@
 +import UIKit
 +
 +@available(iOS 15.0, *)
@@ -771,7 +779,7 @@ new file mode 100644
 +        if !useMessage.isOn { useContext.isOn = false }
 +        useContext.superview?.isHidden = !personal || !useMessage.isOn
 +        quote.isHidden = !personal || !useMessage.isOn
-+        let engine = local ? "На iPhone · Apple Intelligence" : "OpenRouter · " + GGAssistantModel.selected
++        let engine = local ? "На iPhone · Apple Intelligence" : (GGAssistantModel.google(GGAssistantModel.selected) ? "Google · " : "OpenRouter · ") + GGAssistantModel.selected
 +        switch mode {
 +        case .explain, .reply:
 +            caption.text = mode == .reply ? "Каким должен быть ответ? Можно оставить пустым." :
@@ -868,7 +876,7 @@ new file mode 100644
 +    private func review(_ prompt: String, done: @escaping (String) -> Void) {
 +        let device = local
 +        if !device && GGAssistantKey.read().isEmpty { settings(); return }
-+        let whereTo = device ? "Обработка на iPhone" : "Отправить OpenRouter и провайдеру бесплатной модели?"
++        let whereTo = device ? "Обработка на iPhone" : (GGAssistantModel.google(GGAssistantModel.selected) ? "Отправить Google?" : "Отправить OpenRouter и провайдеру модели?")
 +        let quotes = mode == .reply || (mode == .explain && useMessage.isOn)
 +        let note = quotes ? "Продолжайте, только если все участники явно согласны на обработку именно этих сообщений в этом чате. Проверьте имена и личные данные в тексте." : "Проверьте вопрос и личные данные в тексте."
 +        let alert = UIAlertController(title: whereTo, message: note + "\n\n" + GGPrompt.system + "\n\n" + prompt, preferredStyle: .alert)
@@ -948,16 +956,16 @@ new file mode 100644
 +        let stored = !GGAssistantKey.read().isEmpty
 +        let apple = GGAssistantService.russianAvailable
 +        let note = (apple ? "Русская модель Apple доступна." : "Русская модель Apple сейчас недоступна.") +
-+            "\nВведите ID модели OpenRouter. Платные модели могут расходовать баланс."
++            "\nВведите ID модели OpenRouter или Gemini (например gemini-3.1-flash-lite). Ключ должен соответствовать сервису. Платные модели могут расходовать баланс."
 +        let alert = UIAlertController(title: "Модель помощника", message: note, preferredStyle: .alert)
 +        alert.addTextField { field in
 +            field.isSecureTextEntry = true
-+            field.placeholder = stored ? "Новый ключ (необязательно)" : "Ключ OpenRouter · sk-or-…"
++            field.placeholder = "Ключ выбранного сервиса"
 +            field.autocapitalizationType = .none
 +            field.autocorrectionType = .no
 +        }
 +        alert.addTextField { field in
-+            field.placeholder = "provider/model:free"
++            field.placeholder = "provider/model:free или gemini-…"
 +            field.text = GGAssistantModel.selected
 +            field.autocapitalizationType = .none
 +            field.autocorrectionType = .no
@@ -966,19 +974,23 @@ new file mode 100644
 +        alert.addAction(UIAlertAction(title: "Получить ключ OpenRouter ↗", style: .default) { _ in
 +            if let url = URL(string: "https://openrouter.ai/settings/keys") { UIApplication.shared.open(url) }
 +        })
++        alert.addAction(UIAlertAction(title: "Получить ключ Google ↗", style: .default) { _ in
++            if let url = URL(string: "https://aistudio.google.com/apikey") { UIApplication.shared.open(url) }
++        })
 +        alert.addAction(UIAlertAction(title: "Выбрать модель", style: .default) { [weak self, weak alert] _ in
 +            guard let self else { return }
 +            let token = alert?.textFields?.first?.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 +            let id = alert?.textFields?.last?.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 +            guard GGAssistantModel.valid(id) else {
-+                self.status.text = "Введите ID вида provider/model."
++                self.status.text = "Введите ID OpenRouter или gemini-…."
 +                return
 +            }
 +            let apply = { [weak self] in
 +                guard let self else { return }
 +                do {
-+                    if !token.isEmpty { try GGAssistantKey.save(token) }
-+                    guard !GGAssistantKey.read().isEmpty else { throw GGServiceError.key }
++                    let google = GGAssistantModel.google(id)
++                    if !token.isEmpty { try GGAssistantKey.save(token, google: google) }
++                    guard !GGAssistantKey.read(google: google).isEmpty else { throw GGServiceError.key }
 +                    GGAssistantModel.save(id)
 +                    UserDefaults.standard.set(false, forKey: self.localKey)
 +                    self.optionsChanged()
@@ -987,7 +999,7 @@ new file mode 100644
 +            }
 +            if GGAssistantModel.free(id) { apply() }
 +            else {
-+                let confirm = UIAlertController(title: "Возможна оплата", message: "Модель \(id) может списывать средства с баланса OpenRouter.", preferredStyle: .alert)
++                let confirm = UIAlertController(title: "Возможна оплата", message: "Модель \(id) может быть платной. Проверьте тариф выбранного сервиса.", preferredStyle: .alert)
 +                confirm.addAction(UIAlertAction(title: "Отмена", style: .cancel))
 +                confirm.addAction(UIAlertAction(title: "Использовать", style: .default) { _ in apply() })
 +                DispatchQueue.main.async { self.present(confirm, animated: true) }
