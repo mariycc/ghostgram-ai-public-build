@@ -38,6 +38,21 @@ for name in paths:
         marker = "BuildConfig.keychainAccessGroup(baseAppBundleId: baseAppBundleId)"
         assert new.count(marker) == 1
         new = new.replace(marker, 'BuildConfig.keychainAccessGroup(baseAppBundleId: "' + GROUP[6:] + '")')
+    if name in {
+        "submodules/WidgetItems/Sources/WidgetItems.swift",
+        "Telegram/BroadcastUpload/BroadcastUploadExtension.swift",
+        "submodules/TelegramUI/Sources/AppDelegate.swift",
+        "Telegram/SiriIntents/IntentHandler.swift",
+        "Telegram/WidgetKitWidget/TodayViewController.swift",
+    }:
+        # These first bindings formerly served only the derived App Group.
+        # Keep evaluation of the expression and its validation dependencies.
+        assert "let baseAppBundleId =" in new
+        new = new.replace("let baseAppBundleId =", "let _ =", 1)
+    if name.endswith("/GGMigrations.swift"):
+        marker = "if groupIdentifier == nil, let bundleIdentifier = Bundle.main.bundleIdentifier {"
+        assert new.count(marker) == 1
+        new = new.replace(marker, "if groupIdentifier == nil, Bundle.main.bundleIdentifier != nil {", 1)
     changes[path] = new
 
 build = ROOT / "Telegram/BUILD"
