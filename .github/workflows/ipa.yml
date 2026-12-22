@@ -1,0 +1,132 @@
+name: Ghostgram AI - Free public build
+on: workflow_dispatch
+permissions:
+  contents: read
+concurrency:
+  group: ghostgram-ipa
+  cancel-in-progress: false
+jobs:
+  ipa:
+    if: github.event.repository.private == false
+    runs-on: xcode-27
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Check Xcode and disk
+        run: |
+          set -eu
+          if [ -d /Applications/Xcode_27.1.app ]; then
+            sudo xcode-select -s /Applications/Xcode_27.1.app/Contents/Developer
+          fi
+          xcodebuild -version
+          xcodebuild -version | grep -q '^Xcode 27\.'
+          df -h .
+      - uses: actions/checkout@v5
+        with:
+          repository: ichmagmaus111/ghostgram
+          ref: 3d21282cdfde03d8f0abf18cb98a35954b87b256
+          submodules: recursive
+          persist-credentials: false
+          path: source
+      - name: Integrate assistant
+        working-directory: source
+        run: |
+          set -eu
+          git apply --check ../Assistant.patch
+          git apply ../Assistant.patch
+          grep -F 'GGAssistantMenu.register()' Ghostgram/Features/Messages/Sources/GGMessagesModule.swift
+          cp build-system/appstore-configuration.json build-system/ghostgram-configuration.json
+          GG_PATCHES_ONLY=1 bash build-system/GGBuild.sh
+          sed -i '' -e "/^ *'--apple_generate_dsym',/d" -e "/^ *'--output_groups=+dsyms',/d" build-system/Make/Make.py
+          printf '\nbuild --//Telegram:disableProvisioningProfiles\nbuild --features=disable_legacy_signing\n' >> .bazelrc
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('build-system/bazel-rules/rules_apple/apple/internal/partials/provisioning_profile.bzl')
+          src = p.read_text()
+          anchor = '    if not profile_artifact:'
+          assert src.count(anchor) == 1
+          start = src.index(anchor)
+          end = src.index('    intermediate_file =', start)
+          assert 'no provisioning_profile' in src[start:end]
+          p.write_text(src[:start] + anchor + '\n        return struct(bundle_files = [])\n\n' + src[end:])
+          assert 'return struct(bundle_files = [])' in p.read_text()
+          signing = p.parents[1] / 'codesigning_support.bzl'
+          contents = signing.read_text()
+          anchor = 'def _should_sign_bundles(*, provisioning_profile, rule_descriptor, features):'
+          assert contents.count(anchor) == 1
+          signing.write_text(contents.replace(anchor, anchor + '\n    if not provisioning_profile:\n        return False', 1))
+          # LCSign will supply the real profile and its APNs entitlement at signing time.
+          signingConfig = Path('build-system/Make/BuildConfiguration.py')
+          buildSource = signingConfig.read_text()
+          old = "        return resolve_aps_environment_from_directory(source_path=self.directory_path + '/profiles', team_id=self.team_id, bundle_id=self.bundle_id)"
+          assert buildSource.count(old) == 1
+          replacement = "        if os.environ.get('GG_EXTERNAL_SIGNING') == '1':\n            return ''\n" + old
+          signingConfig.write_text(buildSource.replace(old, replacement, 1))
+          import json
+          config = Path('build-system/ghostgram-configuration.json')
+          settings = json.loads(config.read_text())
+          settings.update(bundle_id='org.ghostgram.ai', is_appstore_build='false', enable_icloud=False, enable_siri=False)
+          config.write_text(json.dumps(settings))
+          app = Path('submodules/TelegramUI/Sources/AppDelegate.swift')
+          source = app.read_text()
+          anchor = '        self.window?.makeKeyAndVisible()'
+          assert source.count(anchor) == 1
+          diagnostic = r'''
+                  let diagnosticGroup = "group.\(Bundle.main.bundleIdentifier ?? "")"
+                  if FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: diagnosticGroup) == nil {
+                      let controller = UIViewController()
+                      controller.view.backgroundColor = .systemBackground
+                      let message = UILabel()
+                      message.numberOfLines = 0
+                      message.textAlignment = .center
+                      message.textColor = .label
+                      message.text = "Ghostgram AI\n\nLCSign did not grant access to the App Group.\n\n" + diagnosticGroup + "\n\nRe-sign using a profile that supports this group. Your chats have not been opened."
+                      message.translatesAutoresizingMaskIntoConstraints = false
+                      controller.view.addSubview(message)
+                      NSLayoutConstraint.activate([
+                          message.leadingAnchor.constraint(equalTo: controller.view.leadingAnchor, constant: 24),
+                          message.trailingAnchor.constraint(equalTo: controller.view.trailingAnchor, constant: -24),
+                          message.centerYAnchor.constraint(equalTo: controller.view.centerYAnchor)
+                      ])
+                      self.window?.rootViewController = controller
+                  }
+          '''
+          app.write_text(source.replace(anchor, anchor + '\n' + diagnostic, 1))
+          print('Startup v6: separate bundle ID and visible App Group failure')
+          PY
+      - name: Configure permitted App Group
+        working-directory: source
+        run: python3 ../fix_profile_group.py
+      - name: Build arm64 for LCSign
+        working-directory: source
+        run: |
+          set -eu
+          GG_EXTERNAL_SIGNING=1 python3 -u build-system/Make/Make.py --overrideXcodeVersion build \
+            --configurationPath=build-system/ghostgram-configuration.json \
+            --codesigningInformationPath=build-system/fake-codesigning \
+            --configuration=release_arm64 --buildNumber="$((5000+GITHUB_RUN_NUMBER))"
+          cp -L bazel-bin/Telegram/Telegram.ipa ../Ghostgram-AI-LCSign.ipa
+      - name: Verify IPA
+        run: |
+          python3 - <<'PY'
+          import zipfile, plistlib, re
+          with zipfile.ZipFile("Ghostgram-AI-LCSign.ipa") as z:
+              assert z.testzip() is None
+              info, = [n for n in z.namelist() if re.fullmatch(r"Payload/[^/]+\.app/Info.plist", n)]
+              data = plistlib.loads(z.read(info))
+              root = info[:-len("Info.plist")]
+              assert root + data['CFBundleExecutable'] in z.namelist()
+              assert any(b"https://openrouter.ai/api/v1/chat/completions" in z.read(n) for n in z.namelist() if n.startswith(root) and z.getinfo(n).file_size > 100000)
+          PY
+          shasum -a 256 Ghostgram-AI-LCSign.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Ghostgram-AI-LCSign
+          path: |
+            Ghostgram-AI-LCSign.ipa
+            Ghostgram-AppGroups.plist
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
