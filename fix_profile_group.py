@@ -42,8 +42,6 @@ for name in paths:
         "submodules/WidgetItems/Sources/WidgetItems.swift",
         "Telegram/BroadcastUpload/BroadcastUploadExtension.swift",
         "submodules/TelegramUI/Sources/AppDelegate.swift",
-        "Telegram/SiriIntents/IntentHandler.swift",
-        "Telegram/WidgetKitWidget/TodayViewController.swift",
     }:
         # These first bindings formerly served only the derived App Group.
         # Keep evaluation of the expression and its validation dependencies.
