@@ -99,6 +99,18 @@ jobs:
       - name: Configure permitted App Group
         working-directory: source
         run: python3 ../fix_profile_group.py
+      - name: Limit compiler parallelism
+        working-directory: source
+        run: |
+          set -eu
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('third-party/dav1d/build-dav1d-bazel.sh')
+          s = p.read_text()
+          assert s.count('\nninja\n') == 1
+          p.write_text(s.replace('\nninja\n', '\nninja -j2 -v\n'))
+          PY
+          printf '\nbuild --jobs=2\n' >> .bazelrc
       - name: Build arm64 for LCSign
         working-directory: source
         run: |
