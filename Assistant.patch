@@ -13,7 +13,7 @@ diff --git a/Ghostgram/Features/Messages/Sources/Assistant/GGAssistantCore.swift
 new file mode 100644
 --- /dev/null
 +++ b/Ghostgram/Features/Messages/Sources/Assistant/GGAssistantCore.swift
-@@ -0,0 +1,153 @@
+@@ -0,0 +1,164 @@
 +import Foundation
 +#if canImport(FoundationNetworking)
 +import FoundationNetworking
@@ -106,6 +106,17 @@ new file mode 100644
 +    var errorDescription: String? { rawValue }
 +}
 +
++enum GGAssistantModel {
++    static let automatic = "openrouter/free"
++    private static let storageKey = "GGAssistantOpenRouterModel"
++    static var selected: String { UserDefaults.standard.string(forKey: storageKey) ?? automatic }
++    static func valid(_ id: String) -> Bool {
++        id.range(of: #"^[A-Za-z0-9_~.-]+/[A-Za-z0-9_~.:-]+$"#, options: .regularExpression) != nil && id.count <= 200
++    }
++    static func free(_ id: String) -> Bool { id == automatic || id.hasSuffix(":free") }
++    static func save(_ id: String) { UserDefaults.standard.set(id, forKey: storageKey) }
++}
++
 +enum GGRequests {
 +    static func chat(_ text: String, key: String) throws -> URLRequest {
 +        guard !key.isEmpty, !key.contains(where: { $0.isWhitespace || $0.isNewline }) else { throw GGServiceError.key }
@@ -115,7 +126,7 @@ new file mode 100644
 +        req.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
 +        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
 +        let body: [String: Any] = [
-+            "model": "openrouter/free", "max_tokens": 1152,
++            "model": GGAssistantModel.selected, "max_tokens": 1152,
 +            "provider": ["data_collection": "deny"],
 +            "messages": [["role": "system", "content": GGPrompt.system], ["role": "user", "content": text]]
 +        ]
@@ -597,7 +608,7 @@ diff --git a/Ghostgram/Features/Messages/Sources/Assistant/GGAssistantViewContro
 new file mode 100644
 --- /dev/null
 +++ b/Ghostgram/Features/Messages/Sources/Assistant/GGAssistantViewController.swift
-@@ -0,0 +1,379 @@
+@@ -0,0 +1,401 @@
 +import UIKit
 +
 +@available(iOS 15.0, *)
@@ -760,7 +771,7 @@ new file mode 100644
 +        if !useMessage.isOn { useContext.isOn = false }
 +        useContext.superview?.isHidden = !personal || !useMessage.isOn
 +        quote.isHidden = !personal || !useMessage.isOn
-+        let engine = local ? "На iPhone · Apple Intelligence" : "Облако · OpenRouter Free"
++        let engine = local ? "На iPhone · Apple Intelligence" : "OpenRouter · " + GGAssistantModel.selected
 +        switch mode {
 +        case .explain, .reply:
 +            caption.text = mode == .reply ? "Каким должен быть ответ? Можно оставить пустым." :
@@ -937,11 +948,17 @@ new file mode 100644
 +        let stored = !GGAssistantKey.read().isEmpty
 +        let apple = GGAssistantService.russianAvailable
 +        let note = (apple ? "Русская модель Apple доступна." : "Русская модель Apple сейчас недоступна.") +
-+            "\nOpenRouter Free имеет лимиты. Ключ хранится в связке ключей этого iPhone и используется для всех аккаунтов приложения."
++            "\nВведите ID модели OpenRouter. Платные модели могут расходовать баланс."
 +        let alert = UIAlertController(title: "Модель помощника", message: note, preferredStyle: .alert)
 +        alert.addTextField { field in
 +            field.isSecureTextEntry = true
 +            field.placeholder = stored ? "Новый ключ (необязательно)" : "Ключ OpenRouter · sk-or-…"
++            field.autocapitalizationType = .none
++            field.autocorrectionType = .no
++        }
++        alert.addTextField { field in
++            field.placeholder = "provider/model:free"
++            field.text = GGAssistantModel.selected
 +            field.autocapitalizationType = .none
 +            field.autocorrectionType = .no
 +            field.spellCheckingType = .no
@@ -949,16 +966,32 @@ new file mode 100644
 +        alert.addAction(UIAlertAction(title: "Получить ключ OpenRouter ↗", style: .default) { _ in
 +            if let url = URL(string: "https://openrouter.ai/settings/keys") { UIApplication.shared.open(url) }
 +        })
-+        alert.addAction(UIAlertAction(title: "Выбрать OpenRouter Free", style: .default) { [weak self, weak alert] _ in
++        alert.addAction(UIAlertAction(title: "Выбрать модель", style: .default) { [weak self, weak alert] _ in
 +            guard let self else { return }
-+            do {
-+                let token = alert?.textFields?.first?.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-+                if !token.isEmpty { try GGAssistantKey.save(token) }
-+                guard !GGAssistantKey.read().isEmpty else { throw GGServiceError.key }
-+                UserDefaults.standard.set(false, forKey: self.localKey)
-+                self.optionsChanged()
-+                self.status.text = "Ключ сохранён. Повторите запрос."
-+            } catch { self.failure(error) }
++            let token = alert?.textFields?.first?.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
++            let id = alert?.textFields?.last?.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
++            guard GGAssistantModel.valid(id) else {
++                self.status.text = "Введите ID вида provider/model."
++                return
++            }
++            let apply = { [weak self] in
++                guard let self else { return }
++                do {
++                    if !token.isEmpty { try GGAssistantKey.save(token) }
++                    guard !GGAssistantKey.read().isEmpty else { throw GGServiceError.key }
++                    GGAssistantModel.save(id)
++                    UserDefaults.standard.set(false, forKey: self.localKey)
++                    self.optionsChanged()
++                    self.status.text = "Модель сохранена."
++                } catch { self.failure(error) }
++            }
++            if GGAssistantModel.free(id) { apply() }
++            else {
++                let confirm = UIAlertController(title: "Возможна оплата", message: "Модель \(id) может списывать средства с баланса OpenRouter.", preferredStyle: .alert)
++                confirm.addAction(UIAlertAction(title: "Отмена", style: .cancel))
++                confirm.addAction(UIAlertAction(title: "Использовать", style: .default) { _ in apply() })
++                DispatchQueue.main.async { self.present(confirm, animated: true) }
++            }
 +        })
 +        if apple {
 +            alert.addAction(UIAlertAction(title: "Обрабатывать на iPhone", style: .default) { [weak self] _ in
