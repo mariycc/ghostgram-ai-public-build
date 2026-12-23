@@ -1022,3 +1022,66 @@ new file mode 100644
 +        present(alert, animated: true)
 +    }
 +}
+diff --git a/Ghostgram/Features/Shared/Sources/Messages/GGMessagesSettings.swift b/Ghostgram/Features/Shared/Sources/Messages/GGMessagesSettings.swift
+--- a/Ghostgram/Features/Shared/Sources/Messages/GGMessagesSettings.swift
++++ b/Ghostgram/Features/Shared/Sources/Messages/GGMessagesSettings.swift
+@@ -86,6 +86,7 @@
+     public static let localCreatorChannels = GGAccountSetting<Set<GGPeerKey>>("chats.localCreatorChannels", default: [])
+ 
+     // MARK: Notifications («Уведомления», read by the notification service)
++    public static let localBackgroundNotifications = GGSetting<Bool>("notifications.localBackground", default: false)
+     public static let pinnedNotifications = GGSetting<String>("notifications.pinned", default: GGNotificationDeliveryMode.standard.rawValue, scope: .appGroup, flags: [.extensions])
+     public static let mentionNotifications = GGSetting<String>("notifications.mentions", default: GGNotificationDeliveryMode.standard.rawValue, scope: .appGroup, flags: [.extensions])
+     /// Per chat (peer key → mode), per account.
+@@ -135,6 +136,7 @@
+         let _ = GGMessagesSettings.disableDeleteEffect
+         let _ = GGMessagesSettings.hideRecordButton
+         let _ = GGMessagesSettings.localCreatorChannels
++        let _ = GGMessagesSettings.localBackgroundNotifications
+         let _ = GGMessagesSettings.pinnedNotifications
+         let _ = GGMessagesSettings.mentionNotifications
+         let _ = GGMessagesSettings.pinnedNotificationExceptions
+diff --git a/Ghostgram/Features/Messages/Sources/Menu/GGMessagesMenu.swift b/Ghostgram/Features/Messages/Sources/Menu/GGMessagesMenu.swift
+--- a/Ghostgram/Features/Messages/Sources/Menu/GGMessagesMenu.swift
++++ b/Ghostgram/Features/Messages/Sources/Menu/GGMessagesMenu.swift
+@@ -178,6 +178,7 @@
+             GGMenuChoiceOption(value: GGNotificationDeliveryMode.disabled.rawValue, title: { GGStrings.Notifications.Menu.modeDisabled })
+         ]
+         let section = GGMessagesMenu.notificationsSection
++        GGMenuRegistry.register(toggle("notifications.localBackground", section: section, order: 50, setting: GGMessagesSettings.localBackgroundNotifications, title: { "Локальные фоновые уведомления" }, subtitle: { "Показывать уведомления, пока iOS разрешает работу приложения в фоне. Возможны дубликаты серверных пушей." }))
+         GGMenuRegistry.register(GGMenuRow(id: "notifications.pinned", section: section, order: 100, title: { GGStrings.Notifications.Menu.pinned }, kind: .choice(.global(GGMessagesSettings.pinnedNotifications), options: options)))
+         GGMenuRegistry.register(GGMenuRow(id: "notifications.mentions", section: section, order: 200, title: { GGStrings.Notifications.Menu.mentions }, kind: .choice(.global(GGMessagesSettings.mentionNotifications), options: options)))
+         GGMenuRegistry.register(tab: GGMenuTabDescriptor(id: GGMessagesMenu.exceptionsTab, parent: .category(.messages), title: { GGStrings.Notifications.Exceptions.title }, makeScreen: { context in
+diff --git a/submodules/TelegramUI/Sources/ApplicationContext.swift b/submodules/TelegramUI/Sources/ApplicationContext.swift
+--- a/submodules/TelegramUI/Sources/ApplicationContext.swift
++++ b/submodules/TelegramUI/Sources/ApplicationContext.swift
+@@ -1,5 +1,6 @@
+ import Foundation
+ import UIKit
++import UserNotifications
+ import Intents
+ import TelegramPresentationData
+ import TelegramUIPreferences
+@@ -331,6 +332,22 @@
+             }
+ 
+             if let strongSelf = self, let (messages, _, notify, threadData) = messageList.last, let firstMessage = messages.first {
++                  // Local fallback while iOS still gives the app execution time.
++                  // Keep previews private and respect Telegram's notification decision.
++                  if UIApplication.shared.applicationState == .background,
++                     GGMessagesSettings.localBackgroundNotifications.value,
++                     notify,
++                     !GGContentPrivacyHooks.hidesContent(accountId: strongSelf.context.account.id, peerId: firstMessage.id.peerId) {
++                      let content = UNMutableNotificationContent()
++                      content.title = "Ghostgram"
++                      content.body = "Новое сообщение"
++                      let muted = firstMessage.attributes.contains { attribute in
++                          (attribute as? NotificationInfoMessageAttribute)?.flags.contains(.muted) ?? false
++                      }
++                      if !muted { content.sound = .default }
++                      let identifier = "gg-local-\(firstMessage.id.peerId)-\(firstMessage.id.id)"
++                      UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: identifier, content: content, trigger: nil))
++                  }
+                 if UIApplication.shared.applicationState == .active {
+                     let chatLocation: NavigateToChatControllerParams.Location
+                     if let _ = threadData, let threadId = firstMessage.threadId {
