@@ -9,7 +9,7 @@ jobs:
   ipa:
     if: github.event.repository.private == false
     runs-on: xcode-27
-    timeout-minutes: 180
+    timeout-minutes: 360
     steps:
       - uses: actions/checkout@v5
         with:
