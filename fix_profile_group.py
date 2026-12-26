@@ -42,6 +42,8 @@ for name in paths:
         "submodules/WidgetItems/Sources/WidgetItems.swift",
         "Telegram/BroadcastUpload/BroadcastUploadExtension.swift",
         "submodules/TelegramUI/Sources/AppDelegate.swift",
+        "Telegram/SiriIntents/IntentHandler.swift",
+        "Telegram/WidgetKitWidget/TodayViewController.swift",
     }:
         # These first bindings formerly served only the derived App Group.
         # Keep evaluation of the expression and its validation dependencies.
@@ -61,6 +63,7 @@ for path, new in changes.items():
     path.write_text(new, encoding="utf-8")
 
 # This file contains only the capability needed for signing, never a private key.
-entitlements = {"com.apple.security.application-groups": [GROUP]}
+entitlements = {"com.apple.security.application-groups": [GROUP],
+                "com.apple.developer.usernotifications.communication": True}
 (ROOT.parent / "Ghostgram-AppGroups.plist").write_bytes(plistlib.dumps(entitlements))
 print(f"Configured {GROUP} in {len(changes)} source/build files.")

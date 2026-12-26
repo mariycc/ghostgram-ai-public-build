@@ -1,14 +1,72 @@
-diff --git a/Ghostgram/Features/Messages/Sources/GGMessagesModule.swift b/Ghostgram/Features/Messages/Sources/GGMessagesModule.swift
---- a/Ghostgram/Features/Messages/Sources/GGMessagesModule.swift
-+++ b/Ghostgram/Features/Messages/Sources/GGMessagesModule.swift
-@@ -22,6 +22,7 @@
-         GGTranslateBeforeSending.register()
-         GGPhotoTranslation.register()
-         GGTranslationMenu.register()
-+        GGAssistantMenu.register()
-         GGTranslationQuickAction.register()
-         GGMessageMenuCustomization.register()
-         GGInputAndGestures.register()
+diff --git a/Ghostgram/Features/GhostMode/Sources/GhostAccounts.swift b/Ghostgram/Features/GhostMode/Sources/GhostAccounts.swift
+--- a/Ghostgram/Features/GhostMode/Sources/GhostAccounts.swift
++++ b/Ghostgram/Features/GhostMode/Sources/GhostAccounts.swift
+@@ -110,8 +110,8 @@
+         GGGhostAccounts.resolveLegacyExceptions(context: context)
+     }
+ 
+-    /// One "offline" a few seconds after a send that ghost mode lets out while it hides online:
+-    /// the server counts the send as activity. Re-armed by every send, so a burst ends with one request.
++    /// The server counts sends as activity. Restore offline immediately after its acknowledgement.
++    /// Closely spaced acknowledgements share one request.
+     func scheduleOfflineAfterSend(context: AccountContext) {
+         let account = context.account.id.gg
+         guard let services = self.services[account] else {
+@@ -119,7 +119,7 @@
+         }
+         let accountObject = context.account
+         services.offlineDisposable.set((Signal<Never, NoError>.complete()
+-        |> delay(3.0, queue: Queue.mainQueue())
++        |> delay(0.05, queue: Queue.mainQueue())
+         |> then(Signal<Never, NoError> { subscriber in
+             // Only if "online" is still kept off when the time comes.
+             if GGGhostPresence.shared.resolvedOnline(true, account: account) {
+diff --git a/Ghostgram/Features/GhostMode/Sources/GhostChatTracking.swift b/Ghostgram/Features/GhostMode/Sources/GhostChatTracking.swift
+--- a/Ghostgram/Features/GhostMode/Sources/GhostChatTracking.swift
++++ b/Ghostgram/Features/GhostMode/Sources/GhostChatTracking.swift
+@@ -25,6 +25,16 @@
+         GGChatScreenHooks.lifecycle.register({ event, screen in
+             GGGhostChatTracking.handle(event, screen: screen)
+         }, order: 100)
++        GGOutgoingHooks.didDeliver.register({ accountPeerId, peerId in
++            guard peerId != accountPeerId,
++                  let id = GGAccountHooks.accountId(forAccountPeerId: accountPeerId),
++                  GGGhostPolicy.hides(.online, peerId: peerId, account: id.gg) else { return }
++            Queue.mainQueue().async {
++                if let context = GGGhostAccounts.shared.context(for: id.gg) {
++                    GGGhostAccounts.shared.scheduleOfflineAfterSend(context: context)
++                }
++            }
++        }, order: 100)
+         GGOutgoingHooks.didEnqueue.register({ context, ids in
+             GGGhostChatTracking.didSend(account: context.account, peerId: context.peerId, ids: ids)
+         }, order: 100)
+@@ -159,13 +169,6 @@
+         if GGGhostPolicy.hides(.readReceipts, peerId: peerId, account: accountId) && GGGhostPolicy.readsOnAction(in: peerId, account: accountId) {
+             GGGhostChatTracking.readOnAction(account: account, peerId: peerId, messageId: nil, threadFrom: sent.first)
+         }
+-        if GGGhostPolicy.hides(.online, peerId: peerId, account: accountId) {
+-            Queue.mainQueue().async {
+-                if let context = GGGhostAccounts.shared.context(for: accountId) {
+-                    GGGhostAccounts.shared.scheduleOfflineAfterSend(context: context)
+-                }
+-            }
+-        }
+     }
+ 
+     /// A standalone send of the app (the quick forward from a chat): the same «offline» as after an
+diff --git a/Ghostgram/Features/GhostMode/Sources/GhostMenu.swift b/Ghostgram/Features/GhostMode/Sources/GhostMenu.swift
+--- a/Ghostgram/Features/GhostMode/Sources/GhostMenu.swift
++++ b/Ghostgram/Features/GhostMode/Sources/GhostMenu.swift
+@@ -49,7 +49,7 @@
+             kind: .expandableGroup(master: .account(GGGhostSettings.isEnabled), children: [
+                 GGMenuRow(id: "ghostMode.hideReadReceipts", section: section, order: 100, title: { GGStrings.GhostMode.Menu.hideReadReceipts }, subtitle: { GGStrings.GhostMode.Menu.hideReadReceiptsInfo }, kind: .toggle(.account(GGGhostSettings.hideReadReceipts)), searchKeywords: { [GGStrings.GhostMode.Menu.keywordRead] }),
+                 GGMenuRow(id: "ghostMode.hideStoryViews", section: section, order: 200, title: { GGStrings.GhostMode.Menu.hideStoryViews }, subtitle: { GGStrings.GhostMode.Menu.hideStoryViewsInfo }, kind: .toggle(.account(GGGhostSettings.hideStoryViews)), searchKeywords: { [GGStrings.GhostMode.Menu.keywordStories] }),
+-                GGMenuRow(id: "ghostMode.hideOnline", section: section, order: 300, title: { GGStrings.GhostMode.Menu.hideOnline }, subtitle: { GGStrings.GhostMode.Menu.hideOnlineInfo }, kind: .toggle(.account(GGGhostSettings.hideOnline)), searchKeywords: { [GGStrings.GhostMode.Menu.keywordOnline] }),
++                GGMenuRow(id: "ghostMode.hideOnline", section: section, order: 300, title: { GGStrings.GhostMode.Menu.hideOnline }, subtitle: { "Не отправлять статус «в сети». После отправки сообщения Telegram может кратко показать активность. Клиент сразу возвращает статус «не в сети» после подтверждения отправки." }, kind: .toggle(.account(GGGhostSettings.hideOnline)), searchKeywords: { [GGStrings.GhostMode.Menu.keywordOnline] }),
+                 GGMenuRow(id: "ghostMode.hideTyping", section: section, order: 400, title: { GGStrings.GhostMode.Menu.hideTyping }, subtitle: { GGStrings.GhostMode.Menu.hideTypingInfo }, kind: .toggle(.account(GGGhostSettings.hideTyping)), searchKeywords: { [GGStrings.GhostMode.Menu.keywordTyping] })
+             ]),
+             searchKeywords: { [GGStrings.GhostMode.Menu.keywordGhost] }
 diff --git a/Ghostgram/Features/Messages/Sources/Assistant/GGAssistantCore.swift b/Ghostgram/Features/Messages/Sources/Assistant/GGAssistantCore.swift
 new file mode 100644
 --- /dev/null
@@ -188,7 +246,7 @@ diff --git a/Ghostgram/Features/Messages/Sources/Assistant/GGAssistantMenu.swift
 new file mode 100644
 --- /dev/null
 +++ b/Ghostgram/Features/Messages/Sources/Assistant/GGAssistantMenu.swift
-@@ -0,0 +1,93 @@
+@@ -0,0 +1,95 @@
 +import Foundation
 +import UIKit
 +import Display
@@ -257,6 +315,8 @@ new file mode 100644
 +                    })
 +                    let nav = UINavigationController(rootViewController: controller)
 +                    nav.modalPresentationStyle = .pageSheet
++                    nav.sheetPresentationController?.detents = [.large()]
++                    nav.sheetPresentationController?.prefersGrabberVisible = true
 +                    context.sharedContext.applicationBindings.presentNativeController(nav)
 +                    let reader = MetaDisposable()
 +                    controller.loadHistory = { [weak controller] limit in
@@ -612,11 +672,265 @@ new file mode 100644
 +        return try GGRequests.parseWeb(data)
 +    }
 +}
+diff --git a/Ghostgram/Features/Messages/Sources/Assistant/GGAssistantSheets.swift b/Ghostgram/Features/Messages/Sources/Assistant/GGAssistantSheets.swift
+new file mode 100644
+--- /dev/null
++++ b/Ghostgram/Features/Messages/Sources/Assistant/GGAssistantSheets.swift
+@@ -0,0 +1,249 @@
++import UIKit
++
++@available(iOS 15.0, *)
++final class GGAssistantSettingsController: UITableViewController {
++    var applied: (() -> Void)?
++    private let model = UITextField()
++    private let key = UITextField()
++    private let engine = UISegmentedControl(items: ["OpenRouter", "Google Gemini"])
++    private let feedback = UILabel()
++    private let localKey = "GGAssistant.useLocal.v1"
++
++    init() {
++        super.init(style: .insetGrouped)
++    }
++
++    required init?(coder: NSCoder) { return nil }
++
++    override func viewDidLoad() {
++        super.viewDidLoad()
++        title = "Модель ИИ"
++        navigationItem.leftBarButtonItem = UIBarButtonItem(barButtonSystemItem: .close, target: self, action: #selector(close))
++        navigationItem.rightBarButtonItem = UIBarButtonItem(title: "Сохранить", style: .done, target: self, action: #selector(save))
++        tableView.keyboardDismissMode = .interactive
++        tableView.estimatedRowHeight = 58
++        tableView.rowHeight = UITableView.automaticDimension
++        engine.selectedSegmentIndex = GGAssistantModel.google(GGAssistantModel.selected) ? 1 : 0
++        engine.addTarget(self, action: #selector(providerChanged), for: .valueChanged)
++        model.text = GGAssistantModel.selected
++        model.placeholder = "ID модели"
++        model.accessibilityLabel = "ID модели"
++        key.placeholder = "Вставьте API-ключ"
++        key.accessibilityLabel = "API-ключ"
++        key.isSecureTextEntry = true
++        for field in [model, key] {
++            field.font = .preferredFont(forTextStyle: .body)
++            field.adjustsFontForContentSizeCategory = true
++            field.autocapitalizationType = .none
++            field.autocorrectionType = .no
++            field.spellCheckingType = .no
++            field.clearButtonMode = .whileEditing
++        }
++        feedback.numberOfLines = 0
++        feedback.font = .preferredFont(forTextStyle: .footnote)
++        feedback.textColor = .secondaryLabel
++        updateHint()
++    }
++
++    override func numberOfSections(in tableView: UITableView) -> Int { 4 }
++
++    override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
++        switch section {
++        case 0: return 1
++        case 1: return 3
++        case 2: return GGAssistantService.russianAvailable ? 2 : 1
++        default: return 1
++        }
++    }
++
++    override func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
++        ["Сервис", "Подключение", "Дополнительно", "Хранение ключа"][section]
++    }
++
++    override func tableView(_ tableView: UITableView, titleForFooterInSection section: Int) -> String? {
++        switch section {
++        case 0: return "Выберите сервис, в котором вы получили ключ."
++        case 1: return "Оставьте поле ключа пустым, чтобы использовать сохранённый ключ этого сервиса. Цена и лимиты зависят от выбранной модели."
++        case 2: return GGAssistantService.russianAvailable ? "Модель Apple обрабатывает запросы на iPhone." : "Русская модель Apple сейчас недоступна на этом устройстве."
++        default: return "Ключ хранится в связке ключей iPhone. Содержимое выбранных сообщений передаётся сервису только при отправке запроса."
++        }
++    }
++
++    private func embedded(_ view: UIView) -> UITableViewCell {
++        let cell = UITableViewCell(style: .default, reuseIdentifier: nil)
++        cell.selectionStyle = .none
++        view.translatesAutoresizingMaskIntoConstraints = false
++        cell.contentView.addSubview(view)
++        NSLayoutConstraint.activate([
++            view.leadingAnchor.constraint(equalTo: cell.contentView.layoutMarginsGuide.leadingAnchor),
++            view.trailingAnchor.constraint(equalTo: cell.contentView.layoutMarginsGuide.trailingAnchor),
++            view.topAnchor.constraint(equalTo: cell.contentView.topAnchor, constant: 14),
++            view.bottomAnchor.constraint(equalTo: cell.contentView.bottomAnchor, constant: -14),
++            view.heightAnchor.constraint(greaterThanOrEqualToConstant: 28)
++        ])
++        return cell
++    }
++
++    override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
++        if indexPath.section == 0 { return embedded(engine) }
++        if indexPath.section == 1 {
++            if indexPath.row == 0 { return embedded(model) }
++            if indexPath.row == 1 { return embedded(key) }
++            return embedded(feedback)
++        }
++        let cell = UITableViewCell(style: .default, reuseIdentifier: nil)
++        var content = cell.defaultContentConfiguration()
++        if indexPath.section == 2 {
++            content.text = indexPath.row == 0 ? "Получить API-ключ" : "Использовать модель Apple"
++            content.image = UIImage(systemName: indexPath.row == 0 ? "key.fill" : "iphone")
++            cell.accessoryType = .disclosureIndicator
++        } else {
++            content.text = "Удалить ключ этого сервиса"
++            content.image = UIImage(systemName: "trash")
++            content.textProperties.color = .systemRed
++            content.imageProperties.tintColor = .systemRed
++        }
++        cell.contentConfiguration = content
++        return cell
++    }
++
++    override func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
++        tableView.deselectRow(at: indexPath, animated: true)
++        if indexPath.section == 2 && indexPath.row == 0 {
++            let address = engine.selectedSegmentIndex == 1 ? "https://aistudio.google.com/apikey" : "https://openrouter.ai/settings/keys"
++            if let url = URL(string: address) { UIApplication.shared.open(url) }
++        } else if indexPath.section == 2 && indexPath.row == 1 {
++            UserDefaults.standard.set(true, forKey: localKey)
++            applied?()
++            dismiss(animated: true)
++        } else if indexPath.section == 3 {
++            let alert = UIAlertController(title: "Удалить сохранённый ключ?", message: "Для новых запросов к этому сервису потребуется снова ввести ключ.", preferredStyle: .alert)
++            alert.addAction(UIAlertAction(title: "Отмена", style: .cancel))
++            alert.addAction(UIAlertAction(title: "Удалить", style: .destructive) { [weak self] _ in
++                guard let self else { return }
++                do {
++                    try GGAssistantKey.save("", google: self.engine.selectedSegmentIndex == 1)
++                    self.updateHint()
++                    self.tableView.reloadData()
++                } catch { self.show(error.localizedDescription) }
++            })
++            present(alert, animated: true)
++        }
++    }
++
++    @objc private func providerChanged() {
++        let google = engine.selectedSegmentIndex == 1
++        if GGAssistantModel.google(model.text ?? "") != google {
++            // Keep the Google model ID already configured by the user when possible.
++            model.text = google ? "" : "openrouter/free"
++        }
++        key.text = ""
++        model.placeholder = google ? "gemini-…" : "provider/model или openrouter/free"
++        updateHint()
++        tableView.reloadData()
++    }
++
++    private func updateHint() {
++        let stored = !GGAssistantKey.read(google: engine.selectedSegmentIndex == 1).isEmpty
++        feedback.text = stored ? "Ключ этого сервиса сохранён" : "Добавьте ключ выбранного сервиса"
++        feedback.textColor = stored ? .systemGreen : .secondaryLabel
++    }
++
++    @objc private func close() { dismiss(animated: true) }
++
++    @objc private func save() {
++        view.endEditing(true)
++        let id = (model.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
++        let token = (key.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
++        let google = engine.selectedSegmentIndex == 1
++        guard GGAssistantModel.valid(id), GGAssistantModel.google(id) == google else {
++            show(google ? "Введите ID модели Google, начинающийся с gemini-." : "Введите ID модели OpenRouter.")
++            return
++        }
++        let apply = { [weak self] in
++            guard let self else { return }
++            do {
++                if !token.isEmpty { try GGAssistantKey.save(token, google: google) }
++                guard !GGAssistantKey.read(google: google).isEmpty else { throw GGServiceError.key }
++                GGAssistantModel.save(id)
++                UserDefaults.standard.set(false, forKey: self.localKey)
++                self.applied?()
++                self.dismiss(animated: true)
++            } catch { self.show(error.localizedDescription) }
++        }
++        if GGAssistantModel.free(id) { apply() }
++        else {
++            let alert = UIAlertController(title: "Проверьте стоимость модели", message: "Модель \(id) может расходовать баланс выбранного сервиса.", preferredStyle: .alert)
++            alert.addAction(UIAlertAction(title: "Отмена", style: .cancel))
++            alert.addAction(UIAlertAction(title: "Использовать", style: .default) { _ in apply() })
++            present(alert, animated: true)
++        }
++    }
++
++    private func show(_ text: String) {
++        let alert = UIAlertController(title: "Настройки модели", message: text, preferredStyle: .alert)
++        alert.addAction(UIAlertAction(title: "Понятно", style: .default))
++        present(alert, animated: true)
++    }
++}
++
++@available(iOS 15.0, *)
++final class GGAssistantRequestController: UIViewController {
++    private let prompt: String
++    private let destination: String
++    private let send: () -> Void
++
++    init(prompt: String, destination: String, send: @escaping () -> Void) {
++        self.prompt = prompt
++        self.destination = destination
++        self.send = send
++        super.init(nibName: nil, bundle: nil)
++    }
++
++    required init?(coder: NSCoder) { return nil }
++
++    override func viewDidLoad() {
++        super.viewDidLoad()
++        title = "Перед отправкой"
++        view.backgroundColor = .systemGroupedBackground
++        navigationItem.leftBarButtonItem = UIBarButtonItem(barButtonSystemItem: .cancel, target: self, action: #selector(close))
++        let text = UITextView()
++        text.isEditable = false
++        text.backgroundColor = .secondarySystemGroupedBackground
++        text.layer.cornerRadius = 18
++        text.font = .preferredFont(forTextStyle: .body)
++        text.adjustsFontForContentSizeCategory = true
++        text.textContainerInset = UIEdgeInsets(top: 16, left: 12, bottom: 16, right: 12)
++        text.text = prompt
++        let info = UILabel()
++        info.text = destination + "\nБудет обработан только текст ниже."
++        info.numberOfLines = 0
++        info.font = .preferredFont(forTextStyle: .subheadline)
++        info.textColor = .secondaryLabel
++        var config = UIButton.Configuration.filled()
++        config.title = "Отправить запрос"
++        config.image = UIImage(systemName: "arrow.up")
++        config.imagePadding = 8
++        config.cornerStyle = .large
++        config.contentInsets = NSDirectionalEdgeInsets(top: 16, leading: 18, bottom: 16, trailing: 18)
++        let button = UIButton(configuration: config, primaryAction: UIAction { [weak self] _ in
++            guard let self else { return }
++            let send = self.send
++            self.dismiss(animated: true, completion: send)
++        })
++        let stack = UIStackView(arrangedSubviews: [info, text, button])
++        stack.axis = .vertical
++        stack.spacing = 16
++        stack.translatesAutoresizingMaskIntoConstraints = false
++        view.addSubview(stack)
++        NSLayoutConstraint.activate([
++            stack.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 20),
++            stack.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -20),
++            stack.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 20),
++            stack.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -20),
++            text.heightAnchor.constraint(greaterThanOrEqualToConstant: 100)
++        ])
++    }
++
++    @objc private func close() { dismiss(animated: true) }
++}
 diff --git a/Ghostgram/Features/Messages/Sources/Assistant/GGAssistantViewController.swift b/Ghostgram/Features/Messages/Sources/Assistant/GGAssistantViewController.swift
 new file mode 100644
 --- /dev/null
 +++ b/Ghostgram/Features/Messages/Sources/Assistant/GGAssistantViewController.swift
-@@ -0,0 +1,405 @@
+@@ -0,0 +1,444 @@
 +import UIKit
 +
 +@available(iOS 15.0, *)
@@ -641,6 +955,11 @@ new file mode 100644
 +    private let useContext = UISwitch()
 +    private let quote = UILabel()
 +    private let actions = UIStackView()
++    private let spinner = UIActivityIndicatorView(style: .medium)
++    private let cancelButton = UIButton(type: .system)
++    private let modelLabel = UILabel()
++    private let placeholder = UILabel()
++    private let contextCard = UIStackView()
 +    private let localKey = "GGAssistant.useLocal.v1"
 +    private var local: Bool {
 +        (UserDefaults.standard.object(forKey: localKey) as? Bool) ?? GGAssistantService.russianAvailable
@@ -658,17 +977,20 @@ new file mode 100644
 +
 +    override func viewDidLoad() {
 +        super.viewDidLoad()
-+        title = "Спросить ИИ"
++        title = "Помощник"
 +        navigationItem.leftBarButtonItem = UIBarButtonItem(barButtonSystemItem: .close, target: self, action: #selector(close))
-+        navigationItem.rightBarButtonItem = UIBarButtonItem(title: "Модель", style: .plain, target: self, action: #selector(settings))
++        navigationItem.rightBarButtonItem = UIBarButtonItem(image: UIImage(systemName: "slider.horizontal.3"), style: .plain, target: self, action: #selector(settings))
++        navigationItem.rightBarButtonItem?.accessibilityLabel = "Настройки модели"
 +        view.backgroundColor = .systemGroupedBackground
++        navigationController?.navigationBar.prefersLargeTitles = false
 +        scroll.keyboardDismissMode = .interactive
 +        scroll.translatesAutoresizingMaskIntoConstraints = false
 +        view.addSubview(scroll)
-+        for stack in [body, actions, results] {
++        for stack in [body, actions, results, contextCard] {
 +            stack.axis = .vertical
 +            stack.spacing = 12
 +        }
++        body.spacing = 18
 +        body.translatesAutoresizingMaskIntoConstraints = false
 +        scroll.addSubview(body)
 +        let content = scroll.contentLayoutGuide
@@ -677,35 +999,110 @@ new file mode 100644
 +            scroll.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor),
 +            scroll.leadingAnchor.constraint(equalTo: view.leadingAnchor),
 +            scroll.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-+            body.topAnchor.constraint(equalTo: content.topAnchor, constant: 16),
-+            body.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -22),
-+            body.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
-+            body.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16),
-+            body.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor, constant: -32)
++            body.topAnchor.constraint(equalTo: content.topAnchor, constant: 20),
++            body.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -24),
++            body.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 20),
++            body.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -20),
++            body.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor, constant: -40)
 +        ])
++        let emblem = UIImageView(image: UIImage(systemName: "sparkles", withConfiguration: UIImage.SymbolConfiguration(pointSize: 26, weight: .medium)))
++        emblem.tintColor = .systemIndigo
++        emblem.contentMode = .center
++        emblem.backgroundColor = UIColor.systemIndigo.withAlphaComponent(0.12)
++        emblem.layer.cornerRadius = 16
++        emblem.widthAnchor.constraint(equalToConstant: 54).isActive = true
++        emblem.heightAnchor.constraint(equalToConstant: 54).isActive = true
++        let heading = UILabel()
++        heading.text = "Ghostgram AI"
++        heading.font = .preferredFont(forTextStyle: .title2)
++        heading.adjustsFontForContentSizeCategory = true
++        modelLabel.font = .preferredFont(forTextStyle: .caption1)
++        modelLabel.adjustsFontForContentSizeCategory = true
++        modelLabel.textColor = .secondaryLabel
++        modelLabel.numberOfLines = 2
++        let names = UIStackView(arrangedSubviews: [heading, modelLabel])
++        names.axis = .vertical
++        names.spacing = 4
++        let header = UIStackView(arrangedSubviews: [emblem, names])
++        header.spacing = 14
++        header.alignment = .center
 +        tabs.selectedSegmentIndex = 0
 +        tabs.addTarget(self, action: #selector(changeMode), for: .valueChanged)
-+        for label in [info, caption, status, quote] {
++        tabs.accessibilityLabel = "Задача помощника"
++        for label in [info, caption, status, quote, placeholder] {
 +            label.numberOfLines = 0
 +            label.font = UIFont.preferredFont(forTextStyle: .subheadline)
 +            label.adjustsFontForContentSizeCategory = true
 +            label.textColor = .secondaryLabel
 +        }
-+        quote.text = "«" + String(selected.text.prefix(200)) + (selected.text.count > 200 ? "…»" : "»")
++        quote.text = String(selected.text.prefix(220)) + (selected.text.count > 220 ? "…" : "")
 +        quote.numberOfLines = 4
++        quote.font = .preferredFont(forTextStyle: .body)
 +        quote.textColor = .label
-+        input.backgroundColor = .secondarySystemGroupedBackground
-+        input.layer.cornerRadius = 14
-+        input.textContainerInset = UIEdgeInsets(top: 12, left: 9, bottom: 12, right: 9)
++        let quoteTitle = UILabel()
++        quoteTitle.text = "Выбранное сообщение"
++        quoteTitle.font = .preferredFont(forTextStyle: .caption1)
++        quoteTitle.textColor = .secondaryLabel
++        for item in [quoteTitle, quote, toggle("Включить сообщение", useMessage), toggle("Добавить контекст чата", useContext)] {
++            contextCard.addArrangedSubview(item)
++        }
++        decorate(contextCard)
++        input.backgroundColor = .clear
++        input.textColor = .label
++        input.textContainerInset = UIEdgeInsets(top: 12, left: 0, bottom: 12, right: 0)
 +        input.font = UIFont.preferredFont(forTextStyle: .body)
 +        input.adjustsFontForContentSizeCategory = true
-+        input.heightAnchor.constraint(equalToConstant: 105).isActive = true
++        input.heightAnchor.constraint(equalToConstant: 110).isActive = true
 +        input.delegate = self
-+        for item in [tabs, quote, toggle("Выбранное сообщение", useMessage),
-+                     toggle("До 6 предыдущих сообщений", useContext), caption, input, info, actions, status, results] {
-+            body.addArrangedSubview(item)
-+        }
++        placeholder.text = "Уточните вопрос или пожелания…"
++        placeholder.isUserInteractionEnabled = false
++        placeholder.translatesAutoresizingMaskIntoConstraints = false
++        input.addSubview(placeholder)
++        NSLayoutConstraint.activate([
++            placeholder.leadingAnchor.constraint(equalTo: input.leadingAnchor, constant: 5),
++            placeholder.trailingAnchor.constraint(equalTo: input.trailingAnchor, constant: -5),
++            placeholder.topAnchor.constraint(equalTo: input.topAnchor, constant: 12)
++        ])
++        let compose = card([caption, input])
++        let progress = UIStackView(arrangedSubviews: [spinner, status, cancelButton])
++        progress.spacing = 10
++        progress.alignment = .center
++        spinner.hidesWhenStopped = true
++        cancelButton.setTitle("Стоп", for: .normal)
++        cancelButton.isHidden = true
++        cancelButton.setContentCompressionResistancePriority(.required, for: .horizontal)
++        cancelButton.addTarget(self, action: #selector(cancelRequest), for: .touchUpInside)
++        info.font = .preferredFont(forTextStyle: .footnote)
++        for item in [header, tabs, contextCard, compose, actions, info, progress, results] { body.addArrangedSubview(item) }
 +        changeMode()
++    }
++
++    private func decorate(_ stack: UIStackView) {
++        stack.backgroundColor = .secondarySystemGroupedBackground
++        stack.layer.cornerRadius = 20
++        stack.layer.cornerCurve = .continuous
++        stack.isLayoutMarginsRelativeArrangement = true
++        stack.layoutMargins = UIEdgeInsets(top: 16, left: 16, bottom: 16, right: 16)
++    }
++
++    private func card(_ views: [UIView]) -> UIStackView {
++        let stack = UIStackView(arrangedSubviews: views)
++        stack.axis = .vertical
++        stack.spacing = 12
++        decorate(stack)
++        return stack
++    }
++
++    private func busy(_ active: Bool) {
++        if active { spinner.startAnimating() } else { spinner.stopAnimating() }
++        cancelButton.isHidden = !active
++        actions.isUserInteractionEnabled = !active
++        actions.alpha = active ? 0.5 : 1.0
++    }
++
++    @objc private func cancelRequest() {
++        stop()
++        status.text = "Запрос отменён"
 +    }
 +
 +    override func viewDidDisappear(_ animated: Bool) {
@@ -748,6 +1145,7 @@ new file mode 100644
 +        onLoaded = nil
 +        cancelLoad?()
 +        status.text = nil
++        busy(false)
 +    }
 +
 +    @objc private func close() {
@@ -757,6 +1155,7 @@ new file mode 100644
 +
 +    func textViewDidChange(_ textView: UITextView) {
 +        stop()
++        placeholder.isHidden = !input.text.isEmpty
 +        clear(results)
 +        if query.count > 750 { status.text = "Сократите вопрос до 750 символов." }
 +    }
@@ -764,6 +1163,7 @@ new file mode 100644
 +    @objc private func changeMode() {
 +        input.resignFirstResponder()
 +        input.text = ""
++        placeholder.isHidden = false
 +        useMessage.isOn = true
 +        useContext.isOn = false
 +        scroll.setContentOffset(.zero, animated: false)
@@ -775,16 +1175,18 @@ new file mode 100644
 +        clear(results)
 +        clear(actions)
 +        let personal = mode == .explain || mode == .reply
++        contextCard.isHidden = !personal
 +        useMessage.superview?.isHidden = mode != .explain
 +        if !useMessage.isOn { useContext.isOn = false }
 +        useContext.superview?.isHidden = !personal || !useMessage.isOn
 +        quote.isHidden = !personal || !useMessage.isOn
 +        let engine = local ? "На iPhone · Apple Intelligence" : (GGAssistantModel.google(GGAssistantModel.selected) ? "Google · " : "OpenRouter · ") + GGAssistantModel.selected
++        modelLabel.text = engine
 +        switch mode {
 +        case .explain, .reply:
 +            caption.text = mode == .reply ? "Каким должен быть ответ? Можно оставить пустым." :
 +                (useMessage.isOn ? "Что уточнить? Оставьте пустым для объяснения." : "Задайте любой вопрос без переписки.")
-+            info.text = engine + " · Сначала вы увидите запрос. ИИ может ошибаться."
++            info.text = "Перед отправкой можно проверить текст запроса. Ответы ИИ могут содержать ошибки."
 +            actions.addArrangedSubview(button(mode == .reply ? "Предложить ответы" : (useMessage.isOn ? "Объяснить" : "Спросить"), primary: true) { [weak self] in self?.begin() })
 +        case .find:
 +            caption.text = "Опишите, что помните. Например, «где мы договорились встретиться у метро»."
@@ -836,6 +1238,7 @@ new file mode 100644
 +
 +    private func fetch(_ limit: Int, then: @escaping ([GGAssistantLine]) -> Void) {
 +        status.text = "Читаю локальные сообщения…"
++        busy(true)
 +        onLoaded = then
 +        loadHistory?(limit)
 +    }
@@ -845,6 +1248,7 @@ new file mode 100644
 +        onLoaded = nil
 +        status.text = nil
 +        guard allowed() else { close(); return }
++        busy(false)
 +        callback?(lines)
 +    }
 +
@@ -864,43 +1268,46 @@ new file mode 100644
 +        label.adjustsFontForContentSizeCategory = true
 +        label.numberOfLines = 0
 +        label.text = text
-+        results.addArrangedSubview(label)
-+        results.addArrangedSubview(button("Скопировать") { [weak self] in
++        let copy = button("Скопировать") { [weak self] in
 +            guard let self, self.allowed() else { return }
 +            UIPasteboard.general.setItems([["public.utf8-plain-text": text]],
 +                options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(120)])
-+            self.status.text = "Скопировано на 2 минуты. Вставьте текст в поле сообщения."
-+        })
++            self.status.text = "Текст скопирован"
++        }
++        results.addArrangedSubview(card([label, copy]))
++        UIAccessibility.post(notification: .announcement, argument: "Ответ готов")
 +    }
 +
 +    private func review(_ prompt: String, done: @escaping (String) -> Void) {
 +        let device = local
 +        if !device && GGAssistantKey.read().isEmpty { settings(); return }
-+        let whereTo = device ? "Обработка на iPhone" : (GGAssistantModel.google(GGAssistantModel.selected) ? "Отправить Google?" : "Отправить OpenRouter и провайдеру модели?")
-+        let quotes = mode == .reply || (mode == .explain && useMessage.isOn)
-+        let note = quotes ? "Продолжайте, только если все участники явно согласны на обработку именно этих сообщений в этом чате. Проверьте имена и личные данные в тексте." : "Проверьте вопрос и личные данные в тексте."
-+        let alert = UIAlertController(title: whereTo, message: note + "\n\n" + GGPrompt.system + "\n\n" + prompt, preferredStyle: .alert)
-+        alert.addAction(UIAlertAction(title: "Отмена", style: .cancel))
-+        let confirmation = quotes ? "Согласие есть" : (device ? "Обработать" : "Отправить")
-+        alert.addAction(UIAlertAction(title: confirmation, style: .default) { [weak self] _ in
++        let destination = device ? "Обработка на iPhone" : (GGAssistantModel.google(GGAssistantModel.selected) ? "Google Gemini" : "OpenRouter · " + GGAssistantModel.selected)
++        let review = GGAssistantRequestController(prompt: prompt, destination: destination) { [weak self] in
 +            guard let self, self.allowed() else { return }
 +            self.stop()
++            self.busy(true)
 +            self.status.text = "Готовлю ответ…"
 +            self.job = Task { [weak self] in
 +                do {
 +                    let reply = try await GGAssistantService.answer(prompt, local: device)
 +                    guard !Task.isCancelled, let self, self.allowed() else { return }
++                    self.busy(false)
 +                    self.status.text = nil
 +                    done(reply)
 +                } catch {
 +                    if !Task.isCancelled { self?.failure(error) }
 +                }
 +            }
-+        })
-+        present(alert, animated: true)
++        }
++        let navigation = UINavigationController(rootViewController: review)
++        navigation.modalPresentationStyle = .pageSheet
++        navigation.sheetPresentationController?.detents = [.large()]
++        navigation.sheetPresentationController?.prefersGrabberVisible = true
++        present(navigation, animated: true)
 +    }
 +
 +    private func failure(_ error: Error) {
++        busy(false)
 +        status.text = (error as? GGServiceError)?.rawValue ?? GGServiceError.network.rawValue
 +    }
 +
@@ -909,11 +1316,13 @@ new file mode 100644
 +            guard let self else { return }
 +            let lines = rows + [self.selected]
 +            self.status.text = "Ищу в чате…"
++            self.busy(true)
 +            self.job = Task { [weak self] in
 +                let matches = await Task.detached(priority: .userInitiated) {
 +                    GGAssistantSearch.find(question, expansions: terms, in: lines)
 +                }.value
 +                guard !Task.isCancelled, let self, self.allowed() else { return }
++                self.busy(false)
 +                self.status.text = "Проверено сообщений — \(lines.count). " + (matches.isEmpty ? "Совпадений нет. Попробуйте другие слова." : "Нажмите, чтобы перейти.")
 +                for hit in matches {
 +                    let time = DateFormatter.localizedString(from: Date(timeIntervalSince1970: Double(hit.date)), dateStyle: .short, timeStyle: .short)
@@ -930,15 +1339,17 @@ new file mode 100644
 +
 +    private func web(_ question: String) {
 +        status.text = "Ищу в Википедии…"
++        busy(true)
 +        job = Task { [weak self] in
 +            do {
 +                let refs = try await GGAssistantService.references(question)
 +                guard !Task.isCancelled, let self, self.allowed() else { return }
++                self.busy(false)
 +                guard !refs.isEmpty else { self.status.text = "Ничего не найдено. Попробуйте более короткий запрос или Google."; return }
 +                self.status.text = "Источники · Википедия"
 +                self.results.addArrangedSubview(self.button("Ответить по источникам") { [weak self] in
 +                    self?.review(GGPrompt.make(.web, question: question, selected: nil, sources: refs)) { [weak self] answer in
-+                        self?.status.text = answer
++                        self?.showText(answer)
 +                    }
 +                })
 +                for (i, ref) in refs.enumerated() {
@@ -953,75 +1364,158 @@ new file mode 100644
 +    @objc private func settings() {
 +        stop()
 +        input.resignFirstResponder()
-+        let stored = !GGAssistantKey.read().isEmpty
-+        let apple = GGAssistantService.russianAvailable
-+        let note = (apple ? "Русская модель Apple доступна." : "Русская модель Apple сейчас недоступна.") +
-+            "\nВведите ID модели OpenRouter или Gemini (например gemini-3.1-flash-lite). Ключ должен соответствовать сервису. Платные модели могут расходовать баланс."
-+        let alert = UIAlertController(title: "Модель помощника", message: note, preferredStyle: .alert)
-+        alert.addTextField { field in
-+            field.isSecureTextEntry = true
-+            field.placeholder = "Ключ выбранного сервиса"
-+            field.autocapitalizationType = .none
-+            field.autocorrectionType = .no
++        let controller = GGAssistantSettingsController()
++        controller.applied = { [weak self] in
++            self?.optionsChanged()
++            self?.status.text = "Модель сохранена"
 +        }
-+        alert.addTextField { field in
-+            field.placeholder = "provider/model:free или gemini-…"
-+            field.text = GGAssistantModel.selected
-+            field.autocapitalizationType = .none
-+            field.autocorrectionType = .no
-+            field.spellCheckingType = .no
-+        }
-+        alert.addAction(UIAlertAction(title: "Получить ключ OpenRouter ↗", style: .default) { _ in
-+            if let url = URL(string: "https://openrouter.ai/settings/keys") { UIApplication.shared.open(url) }
-+        })
-+        alert.addAction(UIAlertAction(title: "Получить ключ Google ↗", style: .default) { _ in
-+            if let url = URL(string: "https://aistudio.google.com/apikey") { UIApplication.shared.open(url) }
-+        })
-+        alert.addAction(UIAlertAction(title: "Выбрать модель", style: .default) { [weak self, weak alert] _ in
-+            guard let self else { return }
-+            let token = alert?.textFields?.first?.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-+            let id = alert?.textFields?.last?.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-+            guard GGAssistantModel.valid(id) else {
-+                self.status.text = "Введите ID OpenRouter или gemini-…."
-+                return
-+            }
-+            let apply = { [weak self] in
-+                guard let self else { return }
-+                do {
-+                    let google = GGAssistantModel.google(id)
-+                    if !token.isEmpty { try GGAssistantKey.save(token, google: google) }
-+                    guard !GGAssistantKey.read(google: google).isEmpty else { throw GGServiceError.key }
-+                    GGAssistantModel.save(id)
-+                    UserDefaults.standard.set(false, forKey: self.localKey)
-+                    self.optionsChanged()
-+                    self.status.text = "Модель сохранена."
-+                } catch { self.failure(error) }
-+            }
-+            if GGAssistantModel.free(id) { apply() }
-+            else {
-+                let confirm = UIAlertController(title: "Возможна оплата", message: "Модель \(id) может быть платной. Проверьте тариф выбранного сервиса.", preferredStyle: .alert)
-+                confirm.addAction(UIAlertAction(title: "Отмена", style: .cancel))
-+                confirm.addAction(UIAlertAction(title: "Использовать", style: .default) { _ in apply() })
-+                DispatchQueue.main.async { self.present(confirm, animated: true) }
-+            }
-+        })
-+        if apple {
-+            alert.addAction(UIAlertAction(title: "Обрабатывать на iPhone", style: .default) { [weak self] _ in
-+                guard let self else { return }
-+                UserDefaults.standard.set(true, forKey: self.localKey)
-+                self.optionsChanged()
-+            })
-+        }
-+        if stored {
-+            alert.addAction(UIAlertAction(title: "Удалить ключ", style: .destructive) { [weak self] _ in
-+                do { try GGAssistantKey.save(""); self?.status.text = "Ключ удалён." }
-+                catch { self?.failure(error) }
-+            })
-+        }
-+        alert.addAction(UIAlertAction(title: "Закрыть", style: .cancel))
-+        present(alert, animated: true)
++        let navigation = UINavigationController(rootViewController: controller)
++        navigation.modalPresentationStyle = .pageSheet
++        navigation.sheetPresentationController?.prefersGrabberVisible = true
++        present(navigation, animated: true)
 +    }
 +}
+diff --git a/Ghostgram/Features/Messages/Sources/GGMessagesModule.swift b/Ghostgram/Features/Messages/Sources/GGMessagesModule.swift
+--- a/Ghostgram/Features/Messages/Sources/GGMessagesModule.swift
++++ b/Ghostgram/Features/Messages/Sources/GGMessagesModule.swift
+@@ -22,6 +22,7 @@
+         GGTranslateBeforeSending.register()
+         GGPhotoTranslation.register()
+         GGTranslationMenu.register()
++        GGAssistantMenu.register()
+         GGTranslationQuickAction.register()
+         GGMessageMenuCustomization.register()
+         GGInputAndGestures.register()
+diff --git a/Ghostgram/Features/Messages/Sources/Menu/GGMessagesMenu.swift b/Ghostgram/Features/Messages/Sources/Menu/GGMessagesMenu.swift
+--- a/Ghostgram/Features/Messages/Sources/Menu/GGMessagesMenu.swift
++++ b/Ghostgram/Features/Messages/Sources/Menu/GGMessagesMenu.swift
+@@ -178,6 +178,7 @@
+             GGMenuChoiceOption(value: GGNotificationDeliveryMode.disabled.rawValue, title: { GGStrings.Notifications.Menu.modeDisabled })
+         ]
+         let section = GGMessagesMenu.notificationsSection
++        GGMenuRegistry.register(toggle("notifications.localBackground", section: section, order: 50, setting: GGMessagesSettings.localBackgroundNotifications, title: { "Локальные фоновые уведомления" }, subtitle: { "Показывать уведомления, пока iOS разрешает работу приложения в фоне. Возможны дубликаты серверных пушей." }))
+         GGMenuRegistry.register(GGMenuRow(id: "notifications.pinned", section: section, order: 100, title: { GGStrings.Notifications.Menu.pinned }, kind: .choice(.global(GGMessagesSettings.pinnedNotifications), options: options)))
+         GGMenuRegistry.register(GGMenuRow(id: "notifications.mentions", section: section, order: 200, title: { GGStrings.Notifications.Menu.mentions }, kind: .choice(.global(GGMessagesSettings.mentionNotifications), options: options)))
+         GGMenuRegistry.register(tab: GGMenuTabDescriptor(id: GGMessagesMenu.exceptionsTab, parent: .category(.messages), title: { GGStrings.Notifications.Exceptions.title }, makeScreen: { context in
+diff --git a/Ghostgram/Features/Security/Sources/Accounts/GGAccountHeaderButton.swift b/Ghostgram/Features/Security/Sources/Accounts/GGAccountHeaderButton.swift
+--- a/Ghostgram/Features/Security/Sources/Accounts/GGAccountHeaderButton.swift
++++ b/Ghostgram/Features/Security/Sources/Accounts/GGAccountHeaderButton.swift
+@@ -76,9 +76,9 @@
+     /// The other accounts in Telegram's order, without the current one.
+     static func otherAccounts(context: AccountContext) -> Signal<[AccountWithInfo], NoError> {
+         let currentId = context.account.id
+-        return context.sharedContext.activeAccountsWithInfo
+-        |> map { _, accounts -> [AccountWithInfo] in
+-            return accounts.filter { $0.account.id != currentId }
++        return combineLatest(context.sharedContext.activeAccountsWithInfo, GGHiddenAccounts.ids.signal)
++        |> map { info, _ -> [AccountWithInfo] in
++            return info.accounts.filter { $0.account.id != currentId && !GGHiddenAccounts.contains($0.account.id.int64) }
+         }
+     }
+ 
+diff --git a/Ghostgram/Features/Security/Sources/Accounts/GGAccountsList.swift b/Ghostgram/Features/Security/Sources/Accounts/GGAccountsList.swift
+--- a/Ghostgram/Features/Security/Sources/Accounts/GGAccountsList.swift
++++ b/Ghostgram/Features/Security/Sources/Accounts/GGAccountsList.swift
+@@ -2,6 +2,7 @@
+ import SwiftSignalKit
+ import TelegramCore
+ import AccountContext
++import GGCore
+ 
+ /// How many other signed-in accounts there are, cached for the «Чаты» header button (it answers from
+ /// memory on every header rebuild). «Сворачивать аккаунты в Настройках» was removed (owner,
+@@ -17,9 +18,9 @@
+     func start(context: AccountContext) {
+         self.disposable?.dispose()
+         let currentId = context.account.id
+-        self.disposable = (context.sharedContext.activeAccountsWithInfo
+-        |> map { _, accounts -> Int in
+-            return accounts.filter { $0.account.id != currentId }.count
++        self.disposable = (combineLatest(context.sharedContext.activeAccountsWithInfo, GGHiddenAccounts.ids.signal)
++        |> map { info, _ -> Int in
++            return info.accounts.filter { $0.account.id != currentId && !GGHiddenAccounts.contains($0.account.id.int64) }.count
+         }
+         |> distinctUntilChanged
+         |> deliverOnMainQueue).start(next: { [weak self] count in
+diff --git a/Ghostgram/Features/Security/Sources/Accounts/GGHiddenAccountMenu.swift b/Ghostgram/Features/Security/Sources/Accounts/GGHiddenAccountMenu.swift
+new file mode 100644
+--- /dev/null
++++ b/Ghostgram/Features/Security/Sources/Accounts/GGHiddenAccountMenu.swift
+@@ -0,0 +1,54 @@
++import Foundation
++import UIKit
++import UserNotifications
++import Display
++import SwiftSignalKit
++import TelegramCore
++import TelegramPresentationData
++import AccountContext
++import GGCore
++import GGSettingsUI
++import GGHooks
++
++enum GGHiddenAccountMenu {
++    static func present(_ menu: GGMenuContext) {
++        let context = menu.context
++        // Reuse Ghostgram's local authentication and its existing fallback passcode.
++        GGLocalAuthGate.shared.authenticate(context: context, reason: "Управление скрытыми аккаунтами", completion: { granted in
++            guard granted else { return }
++            let _ = (context.sharedContext.activeAccountsWithInfo |> take(1) |> deliverOnMainQueue).start(next: { info in
++                let presentationData = context.sharedContext.currentPresentationData.with { $0 }
++                let controller = UIAlertController(title: "Скрытые аккаунты", message: "Нажмите на аккаунт, чтобы скрыть его или вернуть в список. Текущий аккаунт остаётся видимым. Скрытие действует только на этом устройстве.", preferredStyle: .actionSheet)
++                for account in info.accounts where account.account.id != context.account.id {
++                    let id = account.account.id
++                    let hidden = GGHiddenAccounts.contains(id.int64)
++                    let name = account.peer.displayTitle(strings: presentationData.strings, displayOrder: presentationData.nameDisplayOrder)
++                    controller.addAction(UIAlertAction(title: (hidden ? "Показать · " : "Скрыть · ") + (name.isEmpty ? "Аккаунт" : name), style: .default) { _ in
++                        GGHiddenAccounts.setHidden(!hidden, id: id.int64)
++                        if !hidden {
++                            UNUserNotificationCenter.current().getDeliveredNotifications { notifications in
++                                let ids = notifications.filter { ($0.request.content.userInfo["accountId"] as? Int64) == id.int64 || ($0.request.content.userInfo["accountId"] as? String) == String(id.int64) }.map { $0.request.identifier }
++                                UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ids)
++                            }
++                        }
++                        GGThemeHooks.invalidate()
++                        menu.presentToast(hidden ? "Аккаунт снова виден" : "Аккаунт скрыт")
++                    })
++                }
++                if !GGHiddenAccounts.ids.value.isEmpty {
++                    controller.addAction(UIAlertAction(title: "Показать все аккаунты", style: .default) { _ in
++                        GGHiddenAccounts.ids.set([])
++                        GGThemeHooks.invalidate()
++                        menu.presentToast("Все аккаунты снова видны")
++                    })
++                }
++                controller.addAction(UIAlertAction(title: "Закрыть", style: .cancel))
++                if let popover = controller.popoverPresentationController {
++                    popover.sourceView = context.sharedContext.mainWindow?.viewController?.view
++                    popover.sourceRect = CGRect(x: 20, y: 80, width: 1, height: 1)
++                }
++                context.sharedContext.applicationBindings.presentNativeController(controller)
++            })
++        })
++    }
++}
+diff --git a/Ghostgram/Features/Security/Sources/Menu/GGSecurityMenu.swift b/Ghostgram/Features/Security/Sources/Menu/GGSecurityMenu.swift
+--- a/Ghostgram/Features/Security/Sources/Menu/GGSecurityMenu.swift
++++ b/Ghostgram/Features/Security/Sources/Menu/GGSecurityMenu.swift
+@@ -382,6 +382,16 @@
+             kind: .toggle(.global(GGSecuritySettings.accountsHeaderButton))
+         ))
+         GGMenuRegistry.register(GGMenuRow(
++            id: "security.accounts.hidden",
++            section: main,
++            order: 200,
++            title: { "Скрытые аккаунты" },
++            subtitle: { "Убрать выбранные аккаунты из переключателя и отключить их уведомления" },
++            icon: .bundle("Chat/Context Menu/Lock"),
++            kind: .action({ context in GGHiddenAccountMenu.present(context) }),
++            label: { _ in String(GGHiddenAccounts.ids.value.count) }
++        ))
++        GGMenuRegistry.register(GGMenuRow(
+             id: "security.accounts.copySettings",
+             section: GGSecurityMenu.accountSettingsSection,
+             order: 100,
 diff --git a/Ghostgram/Features/Shared/Sources/Messages/GGMessagesSettings.swift b/Ghostgram/Features/Shared/Sources/Messages/GGMessagesSettings.swift
 --- a/Ghostgram/Features/Shared/Sources/Messages/GGMessagesSettings.swift
 +++ b/Ghostgram/Features/Shared/Sources/Messages/GGMessagesSettings.swift
@@ -1041,17 +1535,334 @@ diff --git a/Ghostgram/Features/Shared/Sources/Messages/GGMessagesSettings.swift
          let _ = GGMessagesSettings.pinnedNotifications
          let _ = GGMessagesSettings.mentionNotifications
          let _ = GGMessagesSettings.pinnedNotificationExceptions
-diff --git a/Ghostgram/Features/Messages/Sources/Menu/GGMessagesMenu.swift b/Ghostgram/Features/Messages/Sources/Menu/GGMessagesMenu.swift
---- a/Ghostgram/Features/Messages/Sources/Menu/GGMessagesMenu.swift
-+++ b/Ghostgram/Features/Messages/Sources/Menu/GGMessagesMenu.swift
-@@ -178,6 +178,7 @@
-             GGMenuChoiceOption(value: GGNotificationDeliveryMode.disabled.rawValue, title: { GGStrings.Notifications.Menu.modeDisabled })
-         ]
-         let section = GGMessagesMenu.notificationsSection
-+        GGMenuRegistry.register(toggle("notifications.localBackground", section: section, order: 50, setting: GGMessagesSettings.localBackgroundNotifications, title: { "Локальные фоновые уведомления" }, subtitle: { "Показывать уведомления, пока iOS разрешает работу приложения в фоне. Возможны дубликаты серверных пушей." }))
-         GGMenuRegistry.register(GGMenuRow(id: "notifications.pinned", section: section, order: 100, title: { GGStrings.Notifications.Menu.pinned }, kind: .choice(.global(GGMessagesSettings.pinnedNotifications), options: options)))
-         GGMenuRegistry.register(GGMenuRow(id: "notifications.mentions", section: section, order: 200, title: { GGStrings.Notifications.Menu.mentions }, kind: .choice(.global(GGMessagesSettings.mentionNotifications), options: options)))
-         GGMenuRegistry.register(tab: GGMenuTabDescriptor(id: GGMessagesMenu.exceptionsTab, parent: .category(.messages), title: { GGStrings.Notifications.Exceptions.title }, makeScreen: { context in
+diff --git a/Ghostgram/Features/Shared/Sources/Security/GGChatProtection.swift b/Ghostgram/Features/Shared/Sources/Security/GGChatProtection.swift
+--- a/Ghostgram/Features/Shared/Sources/Security/GGChatProtection.swift
++++ b/Ghostgram/Features/Shared/Sources/Security/GGChatProtection.swift
+@@ -35,10 +35,15 @@
+     /// push text (GGNotificationServiceHooks.content).
+     static func register() {
+         GGContentPrivacyHooks.hidesContent.register({ accountId, peerId in
+-            return GGChatProtection.isProtected(account: accountId.gg, peerId: peerId)
++            return GGHiddenAccounts.contains(accountId.int64) || GGChatProtection.isProtected(account: accountId.gg, peerId: peerId)
+         })
+         GGNotificationServiceHooks.content.register({ content, context in
+             guard let accountId = context.accountId, let peerId = context.peerId, !content.isHidden else {
++                return
++            }
++            if GGHiddenAccounts.contains(accountId.int64) {
++                content.isHidden = true
++                content.hidesAttachments = true
+                 return
+             }
+             if !GGChatProtection.isProtected(account: accountId.gg, peerId: peerId) {
+diff --git a/Ghostgram/GGCore/Sources/Core/GGCore.swift b/Ghostgram/GGCore/Sources/Core/GGCore.swift
+--- a/Ghostgram/GGCore/Sources/Core/GGCore.swift
++++ b/Ghostgram/GGCore/Sources/Core/GGCore.swift
+@@ -70,6 +70,7 @@
+         }
+         GGLog.bootstrap(process: environment.process)
+         GGSettingsStore.shared.bootstrap(environment)
++        let _ = GGHiddenAccounts.ids
+         // Registers core.language and resolves the language before the first string is read.
+         let _ = GGLocalization.shared
+     }
+diff --git a/Ghostgram/GGCore/Sources/Settings/GGHiddenAccounts.swift b/Ghostgram/GGCore/Sources/Settings/GGHiddenAccounts.swift
+new file mode 100644
+--- /dev/null
++++ b/Ghostgram/GGCore/Sources/Settings/GGHiddenAccounts.swift
+@@ -0,0 +1,15 @@
++import Foundation
++
++public enum GGHiddenAccounts {
++    public static let ids = GGSetting<Set<Int64>>("security.accounts.hiddenIds", default: [], scope: .appGroup, flags: [.extensions, .noExport])
++
++    public static func contains(_ id: Int64) -> Bool {
++        return ids.value.contains(id)
++    }
++
++    public static func setHidden(_ hidden: Bool, id: Int64) {
++        var updated = ids.value
++        if hidden { updated.insert(id) } else { updated.remove(id) }
++        ids.set(updated)
++    }
++}
+diff --git a/Ghostgram/GGHooks/Core/GGOutgoingHooks.swift b/Ghostgram/GGHooks/Core/GGOutgoingHooks.swift
+--- a/Ghostgram/GGHooks/Core/GGOutgoingHooks.swift
++++ b/Ghostgram/GGHooks/Core/GGOutgoingHooks.swift
+@@ -75,6 +75,9 @@
+     /// delay is not here: it needs the chat's peer (`sendDelay`).
+     public static let messages = GGHookPoint<(inout [EnqueueMessage], GGOutgoingContext) -> Void>("outgoing.messages")
+ 
++    /// Observer after the server confirms a regular send. The account and chat peer ids are stable.
++    public static let didDeliver = GGHookPoint<(PeerId, PeerId) -> Void>("outgoing.didDeliver")
++
+     /// Observer after the messages are stored (ids in the order of the batch, nil = failed).
+     public static let didEnqueue = GGHookPoint<(GGOutgoingContext, [MessageId?]) -> Void>("outgoing.didEnqueue")
+ 
+diff --git a/Ghostgram/GGHooks/TelegramUI/GGLocalNotifications.swift b/Ghostgram/GGHooks/TelegramUI/GGLocalNotifications.swift
+new file mode 100644
+--- /dev/null
++++ b/Ghostgram/GGHooks/TelegramUI/GGLocalNotifications.swift
+@@ -0,0 +1,120 @@
++import Foundation
++import UIKit
++import UserNotifications
++import Intents
++import Postbox
++import TelegramCore
++import TelegramUIPreferences
++import SwiftSignalKit
++import AccountContext
++import AppLock
++import GGCore
++import GGFeaturesShared
++
++/// Local delivery can run only while iOS gives the app background execution time.
++enum GGLocalNotifications {
++    private static var recent: [String] = []
++
++    static func enqueue(context: AccountContext, message: Message, settings: InAppNotificationSettings) {
++        guard UIApplication.shared.applicationState == .background,
++              GGMessagesSettings.localBackgroundNotifications.value,
++              message.flags.contains(.Incoming),
++              message.id.namespace == Namespaces.Message.Cloud,
++              !GGContentPrivacyHooks.hidesContent(accountId: context.account.id, peerId: message.id.peerId) else { return }
++        let identifier = "gg-local-\(context.account.id.int64)-\(message.id.peerId.toInt64())-\(message.id.id)"
++        guard !recent.contains(identifier) else { return }
++        recent.append(identifier)
++        if recent.count > 512 { recent.removeFirst(recent.count - 512) }
++        let locked = (context.sharedContext.appLockContext as? AppLockContextImpl)?.isCurrentlyLocked ?? .single(false)
++        let _ = (combineLatest(
++            context.engine.data.get(TelegramEngine.EngineData.Item.NotificationSettings.Global()),
++            context.engine.data.get(TelegramEngine.EngineData.Item.Peer.NotificationSettings(id: message.id.peerId)),
++            locked |> take(1)
++        ) |> take(1) |> deliverOnMainQueue).start(next: { global, peerSettings, isLocked in
++            guard UIApplication.shared.applicationState == .background,
++                  GGMessagesSettings.localBackgroundNotifications.value,
++                  !GGContentPrivacyHooks.hidesContent(accountId: context.account.id, peerId: message.id.peerId),
++                  let chat = message.peers[message.id.peerId] else { return }
++            let category: EngineGlobalNotificationSettings.CategorySettings
++            if let channel = chat as? TelegramChannel, case .broadcast = channel.info {
++                category = global.channels
++            } else if chat is TelegramGroup || chat is TelegramChannel {
++                category = global.groupChats
++            } else {
++                category = global.privateChats
++            }
++            var previews = category.displayPreviews
++            switch peerSettings.displayPreviews {
++            case .show: previews = true
++            case .hide: previews = false
++            case .default: break
++            }
++            let disclose = !isLocked && settings.displayNameOnLockscreen && previews
++            let content = UNMutableNotificationContent()
++            content.title = disclose ? chat.debugDisplayTitle : "Ghostgram"
++            content.body = "Новое сообщение"
++            content.threadIdentifier = "gg-\(context.account.id.int64)-\(message.id.peerId.toInt64())"
++            content.userInfo = ["accountId": context.account.id.int64, "peerId": message.id.peerId.toInt64(),
++                                "messageId.namespace": message.id.namespace, "messageId.id": message.id.id]
++            if let threadId = message.threadId { content.userInfo["threadId"] = threadId }
++            let muted = message.attributes.contains { ($0 as? NotificationInfoMessageAttribute)?.flags.contains(.muted) ?? false }
++            let sound = peerSettings.messageSound == .default ? category.sound : peerSettings.messageSound
++            if !muted && sound != .none { content.sound = .default }
++            var finalContent: UNNotificationContent = content
++            if disclose {
++                content.body = message.text.isEmpty ? "Медиафайл" : String(message.text.prefix(1000))
++                if #available(iOS 15.0, *) {
++                    let senderPeer = message.author ?? chat
++                    let senderName = senderPeer.debugDisplayTitle
++                    let senderId = "\(context.account.id.int64):\(senderPeer.id.toInt64())"
++                    let sender = INPerson(personHandle: INPersonHandle(value: senderId, type: .unknown), nameComponents: nil,
++                                          displayName: senderName, image: avatar(context: context, peer: senderPeer),
++                                          contactIdentifier: nil, customIdentifier: senderId, isMe: false, suggestionType: .none)
++                    let me = INPerson(personHandle: INPersonHandle(value: "\(context.account.peerId.toInt64())", type: .unknown),
++                                      nameComponents: nil, displayName: nil, image: nil, contactIdentifier: nil,
++                                      customIdentifier: nil, isMe: true, suggestionType: .none)
++                    let group = chat.id == senderPeer.id ? nil : INSpeakableString(spokenPhrase: chat.debugDisplayTitle)
++                    let intent = INSendMessageIntent(recipients: [me], outgoingMessageType: .outgoingMessageText,
++                        content: content.body, speakableGroupName: group, conversationIdentifier: content.threadIdentifier,
++                        serviceName: nil, sender: sender, attachments: nil)
++                    let interaction = INInteraction(intent: intent, response: nil)
++                    interaction.direction = .incoming
++                    interaction.donate(completion: nil)
++                    if let updated = try? content.updating(from: intent) { finalContent = updated }
++                }
++            }
++            let deliveredContent = finalContent
++            UNUserNotificationCenter.current().getDeliveredNotifications { notifications in
++                let alreadyDelivered = notifications.contains { notification in
++                    let info = notification.request.content.userInfo
++                    return (info["accountId"] as? Int64) == context.account.id.int64 &&
++                        (info["peerId"] as? Int64) == message.id.peerId.toInt64() &&
++                        (info["messageId.id"] as? Int32) == message.id.id
++                }
++                if !alreadyDelivered {
++                    UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: identifier, content: deliveredContent, trigger: nil))
++                }
++            }
++        })
++    }
++
++    @available(iOS 15.0, *)
++    private static func avatar(context: AccountContext, peer: Peer) -> INImage? {
++        if let resource = smallestImageRepresentation(peer.profileImageRepresentations)?.resource,
++           let path = context.account.postbox.mediaBox.completedResourcePath(resource),
++           let image = UIImage(contentsOfFile: path), let data = image.jpegData(compressionQuality: 0.85) {
++            return INImage(imageData: data)
++        }
++        let format = UIGraphicsImageRendererFormat()
++        format.scale = 2.0
++        let image = UIGraphicsImageRenderer(size: CGSize(width: 64, height: 64), format: format).image { renderer in
++            UIColor.systemBlue.setFill()
++            renderer.fill(CGRect(x: 0, y: 0, width: 64, height: 64))
++            let text = String(peer.displayLetters.joined().prefix(2)) as NSString
++            let attributes: [NSAttributedString.Key: Any] = [.font: UIFont.systemFont(ofSize: 26, weight: .medium), .foregroundColor: UIColor.white]
++            let size = text.size(withAttributes: attributes)
++            text.draw(at: CGPoint(x: (64 - size.width) / 2, y: (64 - size.height) / 2), withAttributes: attributes)
++        }
++        return image.pngData().map { INImage(imageData: $0) }
++    }
++}
+diff --git a/Telegram/BUILD b/Telegram/BUILD
+--- a/Telegram/BUILD
++++ b/Telegram/BUILD
+@@ -590,7 +590,7 @@
+ <key>com.apple.developer.usernotifications.communication</key>
+ <true/>
+ """
+-communication_notifications_fragment = official_communication_notifications_fragment if (telegram_bundle_id in official_bundle_ids or telegram_bundle_id == "org.ghostgram.app") else "" # GHOST: Ghostgram's profiles carry the entitlement
++communication_notifications_fragment = official_communication_notifications_fragment if (telegram_bundle_id in official_bundle_ids or telegram_bundle_id in ["org.ghostgram.app", "org.ghostgram.ai"]) else "" # Re-sign with a profile that permits communication notifications
+ 
+ official_notification_filtering_fragment = """
+ <key>com.apple.developer.usernotifications.filtering</key>
+diff --git a/submodules/AccountUtils/BUILD b/submodules/AccountUtils/BUILD
+--- a/submodules/AccountUtils/BUILD
++++ b/submodules/AccountUtils/BUILD
+@@ -10,6 +10,7 @@
+         "-warnings-as-errors",
+     ],
+     deps = [
++        "//Ghostgram/GGCore:GGCore",
+         "//submodules/SSignalKit/SwiftSignalKit:SwiftSignalKit",
+         "//submodules/TelegramCore:TelegramCore",
+         "//submodules/AccountContext:AccountContext",
+diff --git a/submodules/AccountUtils/Sources/AccountUtils.swift b/submodules/AccountUtils/Sources/AccountUtils.swift
+--- a/submodules/AccountUtils/Sources/AccountUtils.swift
++++ b/submodules/AccountUtils/Sources/AccountUtils.swift
+@@ -3,6 +3,7 @@
+ import TelegramCore
+ import TelegramUIPreferences
+ import AccountContext
++import GGCore
+ 
+ // GHOST: the account limit goes through GGLimitHooks.accountLimit (Ghostgram: 100 with and without Premium); empty point = 3 / 4
+ public var maximumNumberOfAccounts: Int {
+@@ -43,14 +44,14 @@
+             accounts.append(accountWithPeer(context))
+         }
+         
+-        return combineLatest(accounts)
+-        |> map { accounts -> ((AccountContext, EnginePeer)?, [(AccountContext, EnginePeer, Int32)]) in
++        return combineLatest(combineLatest(accounts), GGHiddenAccounts.ids.signal)
++        |> map { accounts, hidden -> ((AccountContext, EnginePeer)?, [(AccountContext, EnginePeer, Int32)]) in
+             var primaryRecord: (AccountContext, EnginePeer)?
+             if let first = accounts.filter({ $0?.0.account.id == primary?.account.id }).first, let (account, peer, _) = first {
+                 primaryRecord = (account, peer)
+             }
+             let accountRecords: [(AccountContext, EnginePeer, Int32)] = (includePrimary ? accounts : accounts.filter({ $0?.0.account.id != primary?.account.id })).compactMap({ $0 })
+-            return (primaryRecord, accountRecords)
++            return (primaryRecord, accountRecords.filter { $0.0.account.id == primary?.account.id || !hidden.contains($0.0.account.id.int64) })
+         }
+     }
+ }
+diff --git a/submodules/TelegramCore/Sources/State/PendingMessageManager.swift b/submodules/TelegramCore/Sources/State/PendingMessageManager.swift
+--- a/submodules/TelegramCore/Sources/State/PendingMessageManager.swift
++++ b/submodules/TelegramCore/Sources/State/PendingMessageManager.swift
+@@ -536,6 +536,7 @@
+                         return
+                     }
+                     for (peerId, deliveredMessages) in peerIdsWithDeliveredMessages {
++                        for handler in GGOutgoingHooks.didDeliver.handlers { handler(strongSelf.accountPeerId, peerId) }
+                         if let context = strongSelf.peerSummaryContexts[peerId] {
+                             for subscriber in context.messageDeliveredSubscribers.copyItems() {
+                                 subscriber(deliveredMessages)
+@@ -2253,6 +2254,9 @@
+         return applyUpdateMessage(postbox: postbox, stateManager: stateManager, message: message, cacheReferenceKey: content.cacheReferenceKey, result: result, accountPeerId: self.accountPeerId, pendingMessageEvent: { [weak self] pendingMessageDelivered in
+             queue.async {
+                 if let strongSelf = self {
++                    if pendingMessageDelivered.id.namespace == Namespaces.Message.Cloud {
++                        for handler in GGOutgoingHooks.didDeliver.handlers { handler(strongSelf.accountPeerId, message.id.peerId) }
++                    }
+                     if let context = strongSelf.peerSummaryContexts[message.id.peerId] {
+                         for subscriber in context.messageDeliveredSubscribers.copyItems() {
+                             subscriber([pendingMessageDelivered])
+@@ -2297,6 +2301,9 @@
+         return applyUpdateGroupMessages(postbox: postbox, stateManager: stateManager, messages: messages, result: result, pendingMessageEvents: { [weak self] pendingMessagesDelivered in
+             queue.async {
+                 if let strongSelf = self {
++                    if let message = messages.first, pendingMessagesDelivered.contains(where: { $0.id.namespace == Namespaces.Message.Cloud }) {
++                        for handler in GGOutgoingHooks.didDeliver.handlers { handler(strongSelf.accountPeerId, message.id.peerId) }
++                    }
+                     if let message = messages.first, let context = strongSelf.peerSummaryContexts[message.id.peerId], !pendingMessagesDelivered.isEmpty {
+                         for subscriber in context.messageDeliveredSubscribers.copyItems() {
+                             subscriber(pendingMessagesDelivered)
+diff --git a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/BUILD b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/BUILD
+--- a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/BUILD
++++ b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/BUILD
+@@ -55,6 +55,7 @@
+         ":ProfileScreenBundle",
+     ],
+     deps = [
++        "//Ghostgram/GGHooks:GGHooks",
+         "//submodules/AccountContext",
+         "//submodules/AccountUtils",
+         "//submodules/CallListUI",
+diff --git a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Settings/SettingsRowActions.swift b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Settings/SettingsRowActions.swift
+--- a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Settings/SettingsRowActions.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Settings/SettingsRowActions.swift
+@@ -17,6 +17,8 @@
+ extension SettingsScreen {
+     func performRowAction(_ action: SettingsRowAction) {
+         switch action {
++        case let .ghostgram(row):
++            row.action(self.context, self.navigationController as? NavigationController)
+         case let .open(destination):
+             self.openSettings(destination)
+         case let .switchAccount(id):
+diff --git a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Settings/SettingsRowViews.swift b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Settings/SettingsRowViews.swift
+--- a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Settings/SettingsRowViews.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Settings/SettingsRowViews.swift
+@@ -14,10 +14,12 @@
+ import WalletContext
+ import NewsFeedSupport
+ import DeviceAccess
++import GGHooks
+ 
+ /// What a Settings row's tap does (today's `PeerInfoInteraction` calls from `PeerInfoSettingsItems.swift`).
+ enum SettingsRowAction {
+     case open(SettingsDestination)
++    case ghostgram(GGSettingsTabRow)
+     case switchAccount(AccountRecordId)
+     case dismissSuggestion(ServerProvidedSuggestion)
+     case openBot(AttachMenuBot)
+@@ -254,6 +256,16 @@
+                 sections.append(ProfileSectionStackView.Section(id: "settings.\(section.rawValue)", header: nil, rows: cardRows, footer: nil))
+             }
+         }
++        let modRows = GGSettingsTabHooks.visibleRows(placement: .ownSectionAfterMyProfile, context: context)
++        if !modRows.isEmpty {
++            let rows = modRows.map { row -> ProfileInfoCardView.Row in
++                let id = "gg." + row.id
++                actions[id] = .ghostgram(row)
++                return ProfileScreenComponent.disclosureRow(id: id, icon: row.icon(theme), title: row.title(), value: .none, rowsContext: c, contents: &contents)
++            }
++            let index = sections.firstIndex(where: { $0.rows.contains(where: { $0.id == "myProfile" }) }).map { $0 + 1 } ?? 0
++            sections.insert(ProfileSectionStackView.Section(id: "gg.settings", header: nil, rows: rows, footer: nil), at: index)
++        }
+         return SettingsCardRows(sections: sections, actions: actions, accountMenus: accountMenus)
+     }
+ }
 diff --git a/submodules/TelegramUI/Sources/ApplicationContext.swift b/submodules/TelegramUI/Sources/ApplicationContext.swift
 --- a/submodules/TelegramUI/Sources/ApplicationContext.swift
 +++ b/submodules/TelegramUI/Sources/ApplicationContext.swift
@@ -1062,26 +1873,54 @@ diff --git a/submodules/TelegramUI/Sources/ApplicationContext.swift b/submodules
  import Intents
  import TelegramPresentationData
  import TelegramUIPreferences
-@@ -331,6 +332,22 @@
+@@ -330,6 +331,14 @@
+                 return
              }
  
++            if let strongSelf = self {
++                for (messages, _, notify, _) in messageList where notify {
++                    if let message = messages.first {
++                        GGLocalNotifications.enqueue(context: strongSelf.context, message: message,
++                            settings: strongSelf.inAppNotificationSettings ?? .defaultSettings)
++                    }
++                }
++            }
              if let strongSelf = self, let (messages, _, notify, threadData) = messageList.last, let firstMessage = messages.first {
-+                  // Local fallback while iOS still gives the app execution time.
-+                  // Keep previews private and respect Telegram's notification decision.
-+                  if UIApplication.shared.applicationState == .background,
-+                     GGMessagesSettings.localBackgroundNotifications.value,
-+                     notify,
-+                     !GGContentPrivacyHooks.hidesContent(accountId: strongSelf.context.account.id, peerId: firstMessage.id.peerId) {
-+                      let content = UNMutableNotificationContent()
-+                      content.title = "Ghostgram"
-+                      content.body = "Новое сообщение"
-+                      let muted = firstMessage.attributes.contains { attribute in
-+                          (attribute as? NotificationInfoMessageAttribute)?.flags.contains(.muted) ?? false
-+                      }
-+                      if !muted { content.sound = .default }
-+                      let identifier = "gg-local-\(firstMessage.id.peerId)-\(firstMessage.id.id)"
-+                      UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: identifier, content: content, trigger: nil))
-+                  }
                  if UIApplication.shared.applicationState == .active {
                      let chatLocation: NavigateToChatControllerParams.Location
-                     if let _ = threadData, let threadId = firstMessage.threadId {
+diff --git a/submodules/TelegramUI/Sources/SharedAccountContext.swift b/submodules/TelegramUI/Sources/SharedAccountContext.swift
+--- a/submodules/TelegramUI/Sources/SharedAccountContext.swift
++++ b/submodules/TelegramUI/Sources/SharedAccountContext.swift
+@@ -91,6 +91,7 @@
+ import GiftOptionsScreen
+ import GiftViewScreen
+ import GGHooks // GHOST: account points
++import GGCore
+ import StarsIntroScreen
+ import WalletScreen
+ import WalletReceiveScreen
+@@ -1971,9 +1972,10 @@
+             queue: .mainQueue(),
+             settings,
+             self.activeAccountContexts,
+-            updatedApsToken
++            updatedApsToken,
++            GGHiddenAccounts.ids.signal
+         )
+-        |> mapToSignal { settings, activeAccountsAndInfo, apsNotificationToken -> Signal<(Bool, Data?), NoError> in
++        |> mapToSignal { settings, activeAccountsAndInfo, apsNotificationToken, hiddenAccounts -> Signal<(Bool, Data?), NoError> in
+             let (primary, activeAccounts, _) = activeAccountsAndInfo
+             var appliedApsList: [Signal<Bool?, NoError>] = []
+             var appliedVoipList: [Signal<Never, NoError>] = []
+@@ -1998,6 +2000,11 @@
+                 }
+             }
+             
++            let hiddenProductionUserIds = Set(activeAccounts.filter { hiddenAccounts.contains($0.0.int64) && !$0.1.account.testingEnvironment }.map { $0.1.account.peerId.id })
++            let hiddenTestingUserIds = Set(activeAccounts.filter { hiddenAccounts.contains($0.0.int64) && $0.1.account.testingEnvironment }.map { $0.1.account.peerId.id })
++            activeProductionUserIds.removeAll { hiddenProductionUserIds.contains($0) }
++            activeTestingUserIds.removeAll { hiddenTestingUserIds.contains($0) }
++
+             for (_, account, _) in activeAccounts {
+                 let appliedAps: Signal<Bool, NoError>
+                 let appliedVoip: Signal<Never, NoError>
