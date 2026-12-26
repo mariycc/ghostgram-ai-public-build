@@ -42,13 +42,14 @@ for name in paths:
         "submodules/WidgetItems/Sources/WidgetItems.swift",
         "Telegram/BroadcastUpload/BroadcastUploadExtension.swift",
         "submodules/TelegramUI/Sources/AppDelegate.swift",
-        "Telegram/SiriIntents/IntentHandler.swift",
-        "Telegram/WidgetKitWidget/TodayViewController.swift",
     }:
-        # These first bindings formerly served only the derived App Group.
+        # These three first bindings served only the derived App Group.
         # Keep evaluation of the expression and its validation dependencies.
+        # Siri and WidgetKit still use baseAppBundleId after the App Group is resolved.
         assert "let baseAppBundleId =" in new
         new = new.replace("let baseAppBundleId =", "let _ =", 1)
+    if name in {"Telegram/SiriIntents/IntentHandler.swift", "Telegram/WidgetKitWidget/TodayViewController.swift"}:
+        assert "let baseAppBundleId =" in new, f"Required bundle identifier declaration missing in {name}"
     if name.endswith("/GGMigrations.swift"):
         marker = "if groupIdentifier == nil, let bundleIdentifier = Bundle.main.bundleIdentifier {"
         assert new.count(marker) == 1
