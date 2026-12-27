@@ -7107,7 +7107,7 @@ diff --git a/Ghostgram/GGHooks/TelegramUI/GGLocalNotifications.swift b/Ghostgram
 new file mode 100644
 --- /dev/null
 +++ b/Ghostgram/GGHooks/TelegramUI/GGLocalNotifications.swift
-@@ -0,0 +1,201 @@
+@@ -0,0 +1,211 @@
 +import Foundation
 +import UIKit
 +import UserNotifications
@@ -7157,7 +7157,7 @@ new file mode 100644
 +        guard !recent.contains(identifier) else { return }
 +        recent.append(identifier)
 +        if recent.count > 512 { recent.removeFirst(recent.count - 512) }
-+        let locked = (context.sharedContext.appLockContext as? AppLockContextImpl)?.isCurrentlyLocked ?? .single(false)
++        let locked = previewLockState(context: context)
 +        let _ = (combineLatest(
 +            context.engine.data.get(TelegramEngine.EngineData.Item.NotificationSettings.Global()),
 +            context.engine.data.get(TelegramEngine.EngineData.Item.Peer.NotificationSettings(id: message.id.peerId)),
@@ -7243,7 +7243,7 @@ new file mode 100644
 +                        namespace == Int64(message.id.namespace) &&
 +                        number(info["messageId.id"] ?? info["msg_id"]) == Int64(message.id.id)
 +                }
-+                let locked = (context.sharedContext.appLockContext as? AppLockContextImpl)?.isCurrentlyLocked ?? .single(false)
++                let locked = previewLockState(context: context)
 +                let _ = (locked |> take(1) |> deliverOnMainQueue).start(next: { isLocked in
 +                    guard UIApplication.shared.applicationState != .active, enabled,
 +                          !GGHiddenAccounts.contains(context.account.id.int64),
@@ -7267,6 +7267,16 @@ new file mode 100644
 +        if let value = value as? NSNumber { return value.int64Value }
 +        if let value = value as? String { return Int64(value) }
 +        return nil
++    }
++
++    private static func previewLockState(context: AccountContext) -> Signal<Bool, NoError> {
++        guard let appLock = context.sharedContext.appLockContext as? AppLockContextImpl else { return .single(false) }
++        return appLock.autolockDeadline
++        |> mapToSignal { deadline -> Signal<Bool, NoError> in
++            // Keep the conservative policy when an app auto-lock deadline is configured.
++            if deadline != nil { return appLock.isCurrentlyLocked }
++            return appLock.isPasscodeLocked
++        }
 +    }
 +
 +    private static func avatarImageData(context: AccountContext, peer: Peer) -> Signal<Data?, NoError> {
