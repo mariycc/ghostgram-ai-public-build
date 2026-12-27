@@ -6306,7 +6306,7 @@ diff --git a/Ghostgram/Features/Video/Sources/GGVideoSession.swift b/Ghostgram/F
 new file mode 100644
 --- /dev/null
 +++ b/Ghostgram/Features/Video/Sources/GGVideoSession.swift
-@@ -0,0 +1,293 @@
+@@ -0,0 +1,300 @@
 +import Foundation
 +import UIKit
 +import Combine
@@ -6317,7 +6317,7 @@ new file mode 100644
 +
 +/// Retained by the feature while PiP is active, including after the library screen is closed.
 +@MainActor
-+final class GGVideoSession: NSObject, ObservableObject, AVPlayerViewControllerDelegate {
++final class GGVideoSession: NSObject, ObservableObject, @MainActor AVPlayerViewControllerDelegate {
 +    let account: Int64
 +    @Published private(set) var selection: GGVideoSelection?
 +    @Published private(set) var importing = false
@@ -6356,11 +6356,18 @@ new file mode 100644
 +    }
 +
 +    deinit {
-+        engine.pause()
 +        lease?.dispose()
 +        if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
 +        if let failureObserver { NotificationCenter.default.removeObserver(failureObserver) }
-+        if let ownedSelection { GGVideoStore.remove(ownedSelection) }
++        // The last reference may be released off the main actor. Keep the engine
++        // and its file alive until the main queue has stopped playback.
++        let player = engine
++        let file = ownedSelection
++        DispatchQueue.main.async {
++            player.pause()
++            player.replaceCurrentItem(with: nil)
++            if let file { GGVideoStore.remove(file) }
++        }
 +    }
 +
 +    var canKeepPlaying: Bool { pipStarting || pipActive || restoration != nil }
