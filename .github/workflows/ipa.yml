@@ -36,6 +36,11 @@ jobs:
           set -eu
           git apply --check ../Assistant.patch
           git apply ../Assistant.patch
+          grep -F 'GGMusicModule.register()' Ghostgram/Features/Sources/GGFeatures.swift
+          grep -F 'SFSafariViewController(url: page.url' Ghostgram/Features/Music/Sources/GGMusicYandexBrowser.swift
+          grep -F 'NSAppleMusicUsageDescription' Telegram/BUILD
+          test "$(grep -c 'ggWebPushCompletion(' Ghostgram/Features/SideloadPush/Sources/GGWebPushRegistrar.swift)" = 3
+          xcrun swiftc -frontend -parse Ghostgram/Features/Music/Sources/*.swift
           grep -F 'GGAssistantMenu.register()' Ghostgram/Features/Messages/Sources/GGMessagesModule.swift
           cp build-system/appstore-configuration.json build-system/ghostgram-configuration.json
           GG_PATCHES_ONLY=1 bash build-system/GGBuild.sh
@@ -71,6 +76,9 @@ jobs:
           config.write_text(json.dumps(settings))
           print('Sideload startup: shared container when available, private sandbox otherwise')
           PY
+      - name: Check new music screens against iOS SDK
+        working-directory: source
+        run: python3 ../preflight_music.py
       - name: Configure permitted App Group
         working-directory: source
         run: python3 ../fix_profile_group.py
@@ -118,6 +126,7 @@ jobs:
               assert data['CFBundleIdentifier'] == 'org.ghostgram.ai'
               assert data['CFBundleVersion'] == str(5000 + int(os.environ['GITHUB_RUN_NUMBER']))
               assert 'audio' in data.get('UIBackgroundModes', [])
+              assert data.get('NSAppleMusicUsageDescription')
               assert root + 'Frameworks/GGXrayCore.framework/GGXrayCore' in z.namelist()
               missing = {b'https://openrouter.ai/api/v1/chat/completions', b'sideloadPush.localKeepAlive', b'notifications.avatarAttachment'}
               for n in z.namelist():
