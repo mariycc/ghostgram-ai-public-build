@@ -30,7 +30,7 @@ jobs:
           submodules: recursive
           persist-credentials: false
           path: source
-      - name: Integrate assistant
+      - name: Integrate assistant and GhostGram v2 features
         working-directory: source
         run: |
           set -eu
@@ -69,32 +69,7 @@ jobs:
           settings = json.loads(config.read_text())
           settings.update(bundle_id='org.ghostgram.ai', is_appstore_build='false', enable_icloud=False, enable_siri=False)
           config.write_text(json.dumps(settings))
-          app = Path('submodules/TelegramUI/Sources/AppDelegate.swift')
-          source = app.read_text()
-          anchor = '        self.window?.makeKeyAndVisible()'
-          assert source.count(anchor) == 1
-          diagnostic = r'''
-                  let diagnosticGroup = "group.\(Bundle.main.bundleIdentifier ?? "")"
-                  if FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: diagnosticGroup) == nil {
-                      let controller = UIViewController()
-                      controller.view.backgroundColor = .systemBackground
-                      let message = UILabel()
-                      message.numberOfLines = 0
-                      message.textAlignment = .center
-                      message.textColor = .label
-                      message.text = "Ghostgram AI\n\nLCSign did not grant access to the App Group.\n\n" + diagnosticGroup + "\n\nRe-sign using a profile that supports this group. Your chats have not been opened."
-                      message.translatesAutoresizingMaskIntoConstraints = false
-                      controller.view.addSubview(message)
-                      NSLayoutConstraint.activate([
-                          message.leadingAnchor.constraint(equalTo: controller.view.leadingAnchor, constant: 24),
-                          message.trailingAnchor.constraint(equalTo: controller.view.trailingAnchor, constant: -24),
-                          message.centerYAnchor.constraint(equalTo: controller.view.centerYAnchor)
-                      ])
-                      self.window?.rootViewController = controller
-                  }
-          '''
-          app.write_text(source.replace(anchor, anchor + '\n' + diagnostic, 1))
-          print('Startup v6: separate bundle ID and visible App Group failure')
+          print('Sideload startup: shared container when available, private sandbox otherwise')
           PY
       - name: Configure permitted App Group
         working-directory: source
@@ -111,6 +86,16 @@ jobs:
           p.write_text(s.replace('\nninja\n', '\nninja -j2 -v\n'))
           PY
           printf '\nbuild --jobs=2\n' >> .bazelrc
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: source/Ghostgram/Features/Vless/Core/go/go.mod
+          cache-dependency-path: source/Ghostgram/Features/Vless/Core/go/go.sum
+      - name: Bundle optional VLESS core
+        working-directory: source
+        env:
+          GOMAXPROCS: "2"
+          GOFLAGS: "-p=2"
+        run: bash Ghostgram/Features/Vless/Core/build-core.sh
       - name: Build arm64 for LCSign
         working-directory: source
         run: |
@@ -123,14 +108,24 @@ jobs:
       - name: Verify IPA
         run: |
           python3 - <<'PY'
-          import zipfile, plistlib, re
+          import zipfile, plistlib, re, os
           with zipfile.ZipFile("Ghostgram-AI-LCSign.ipa") as z:
               assert z.testzip() is None
               info, = [n for n in z.namelist() if re.fullmatch(r"Payload/[^/]+\.app/Info.plist", n)]
               data = plistlib.loads(z.read(info))
               root = info[:-len("Info.plist")]
               assert root + data['CFBundleExecutable'] in z.namelist()
-              assert any(b"https://openrouter.ai/api/v1/chat/completions" in z.read(n) for n in z.namelist() if n.startswith(root) and z.getinfo(n).file_size > 100000)
+              assert data['CFBundleIdentifier'] == 'org.ghostgram.ai'
+              assert data['CFBundleVersion'] == str(5000 + int(os.environ['GITHUB_RUN_NUMBER']))
+              assert 'audio' in data.get('UIBackgroundModes', [])
+              assert root + 'Frameworks/GGXrayCore.framework/GGXrayCore' in z.namelist()
+              missing = {b'https://openrouter.ai/api/v1/chat/completions', b'sideloadPush.localKeepAlive', b'notifications.avatarAttachment'}
+              for n in z.namelist():
+                  if n.startswith(root) and z.getinfo(n).file_size > 100000:
+                      payload = z.read(n)
+                      assert b'LCSign did not grant access to the App Group.' not in payload
+                      missing = {marker for marker in missing if marker not in payload}
+              assert not missing, missing
           PY
           shasum -a 256 Ghostgram-AI-LCSign.ipa
       - uses: actions/upload-artifact@v4
@@ -138,7 +133,7 @@ jobs:
           name: Ghostgram-AI-LCSign
           path: |
             Ghostgram-AI-LCSign.ipa
-            Ghostgram-AppGroups.plist
+            INSTALL-RU.txt
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
           compression-level: 0
