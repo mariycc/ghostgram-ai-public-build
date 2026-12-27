@@ -840,13 +840,14 @@ new file mode 100644
 diff --git a/Ghostgram/Features/BUILD b/Ghostgram/Features/BUILD
 --- a/Ghostgram/Features/BUILD
 +++ b/Ghostgram/Features/BUILD
-@@ -32,6 +32,9 @@
+@@ -32,6 +32,10 @@
          "//Ghostgram/Features/RegDate:GGRegDate",
          # OWN1108-C: «Скачивание из TikTok»
          "//Ghostgram/Features/TikTok:GGTikTok",
 +        # GhostGram v2: Sideload Push (Local Keep-Alive + Telegram Web Push token_type=10)
 +        "//Ghostgram/Features/SideloadPush:GGSideloadPush",
 +        "//Ghostgram/Features/Music:GGMusic",
++        "//Ghostgram/Features/Video:GGVideo",
      ],
      visibility = [
          "//visibility:public",
@@ -5986,24 +5987,815 @@ new file mode 100644
 diff --git a/Ghostgram/Features/Sources/GGFeatures.swift b/Ghostgram/Features/Sources/GGFeatures.swift
 --- a/Ghostgram/Features/Sources/GGFeatures.swift
 +++ b/Ghostgram/Features/Sources/GGFeatures.swift
-@@ -16,6 +16,8 @@
+@@ -16,6 +16,9 @@
  import GGExtras
  import GGRegDate
  import GGTikTok
 +import GGSideloadPush
 +import GGMusic
++import GGVideo
  
  /// Aggregator of the feature modules, called from `AppDelegate` (see FOUNDATION_SPEC §2):
  /// `GGCore.bootstrap` → `GGFeatures.registerAll()` → `GGCore.runGlobalMigrations()` →
-@@ -44,5 +46,8 @@
+@@ -44,5 +47,9 @@
          GGRegDateModule.register()
          // OWN1108-C: «Скачивание из TikTok».
          GGTikTokModule.register()
 +        // GhostGram v2: Sideload Push (Local Keep-Alive + Web Push relay).
 +        GGSideloadPushModule.register()
 +        GGMusicModule.register()
++        GGVideoModule.register()
      }
  }
+diff --git a/Ghostgram/Features/Video/BUILD b/Ghostgram/Features/Video/BUILD
+new file mode 100644
+--- /dev/null
++++ b/Ghostgram/Features/Video/BUILD
+@@ -0,0 +1,16 @@
++load("@build_bazel_rules_swift//swift:swift.bzl", "swift_library")
++
++swift_library(
++    name = "GGVideo",
++    module_name = "GGVideo",
++    srcs = glob(["Sources/**/*.swift"]),
++    deps = [
++        "//Ghostgram/GGCore:GGCore",
++        "//Ghostgram/GGSettingsUI:GGSettingsUI",
++        "//submodules/AccountContext:AccountContext",
++        "//submodules/SSignalKit/SwiftSignalKit:SwiftSignalKit",
++        "//submodules/TelegramAudio:TelegramAudio",
++        "//submodules/TelegramCore:TelegramCore",
++    ],
++    visibility = ["//visibility:public"],
++)
+diff --git a/Ghostgram/Features/Video/Sources/GGVideoModule.swift b/Ghostgram/Features/Video/Sources/GGVideoModule.swift
+new file mode 100644
+--- /dev/null
++++ b/Ghostgram/Features/Video/Sources/GGVideoModule.swift
+@@ -0,0 +1,107 @@
++import UIKit
++import SwiftUI
++import GGCore
++import GGSettingsUI
++import AccountContext
++import TelegramCore
++import SwiftSignalKit
++
++public enum GGVideoModule {
++    @MainActor private static var active: GGVideoSession?
++    @MainActor private static var accounts: Disposable?
++    @MainActor private static var picker: GGVideoPicker?
++    @MainActor private static var pickerID: UUID?
++
++    public static func register() {
++        let group = GGMenuSectionID("media.video")
++        GGMenuRegistry.register(section: GGMenuSectionDescriptor(
++            id: group, screen: .category(.media), order: 360, header: { "Видео" }
++        ))
++        GGMenuRegistry.register(GGMenuRow(
++            id: "video.open", section: group, order: 100,
++            title: { "Видеоплеер" }, subtitle: { "Видео с iPhone и картинка в картинке" },
++            icon: .system("play.rectangle.on.rectangle"),
++            kind: .action({ context in DispatchQueue.main.async { show(context) } }),
++            searchKeywords: { ["видео", "плеер", "PiP", "картинка в картинке", "Фото", "Файлы"] }
++        ))
++        GGAccountHooks.accountWillBeRemoved.register({ id in
++            let key = id.gg.rawValue
++            DispatchQueue.main.async {
++                if active?.account == key { releasePlayer() }
++            }
++        })
++    }
++
++    @MainActor private static func show(_ menu: GGMenuContext) {
++        let key = menu.accountID.rawValue
++        let shared = menu.context.sharedContext
++        if active?.account != key {
++            releasePlayer()
++            let session = GGVideoSession(account: key, audio: shared.mediaManager.audioSession)
++            active = session
++            session.finishedInBackground = { [weak session] in
++                if let session, active === session { releasePlayer() }
++            }
++            accounts = (shared.activeAccountContexts |> deliverOnMainQueue).start(next: { state in
++                let nextKey = state.primary?.account.id.gg.rawValue
++                DispatchQueue.main.async {
++                    if nextKey != key && active?.account == key { releasePlayer() }
++                }
++            })
++        }
++        guard let session = active else { return }
++        if session.libraryHost?.viewIfLoaded?.window != nil { return }
++        // Keep the presentation anchor independent of the settings screen: PiP can
++        // restore playback after that screen has been left or dismissed.
++        let window = menu.navigationController?.viewIfLoaded?.window
++            ?? UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
++                .flatMap { $0.windows }.first { $0.isKeyWindow }
++        session.presentPlayer = { [weak window] controller in
++            guard let root = window?.rootViewController else { return false }
++            var presenter = root
++            while let next = presenter.presentedViewController { presenter = next }
++            guard presenter !== controller, !presenter.isBeingDismissed,
++                  controller.presentingViewController == nil else { return false }
++            presenter.present(controller, animated: true)
++            return true
++        }
++        let host = UIHostingController(rootView: GGVideoView(session: session,
++            photos: { choose(.photos, session: session) },
++            files: { choose(.files, session: session) },
++            close: { [weak session] in
++                guard let session else { return }
++                session.libraryHost?.dismiss(animated: true) { session.libraryClosed() }
++            }))
++        session.libraryHost = host
++        host.modalPresentationStyle = .fullScreen
++        menu.presentNative(host)
++    }
++
++    @MainActor private static func choose(_ source: GGVideoPicker.Source, session: GGVideoSession) {
++        guard active === session, picker == nil, let host = session.libraryHost,
++              let ticket = session.beginSelection() else { return }
++        let id = UUID()
++        let next = GGVideoPicker { [weak session] result in
++            if pickerID == id { picker = nil; pickerID = nil }
++            if let session { session.accept(result, ticket: ticket) }
++            else if case let .success(selection?) = result { GGVideoStore.remove(selection) }
++        }
++        pickerID = id
++        picker = next
++        next.present(source, from: host)
++    }
++
++    @MainActor private static func releasePlayer() {
++        let previous = active
++        let host = previous?.libraryHost
++        active = nil
++        accounts?.dispose()
++        accounts = nil
++        previous?.invalidate()
++        let pending = picker
++        picker = nil
++        pickerID = nil
++        pending?.cancel()
++        host?.dismiss(animated: false)
++    }
++}
+diff --git a/Ghostgram/Features/Video/Sources/GGVideoPicker.swift b/Ghostgram/Features/Video/Sources/GGVideoPicker.swift
+new file mode 100644
+--- /dev/null
++++ b/Ghostgram/Features/Video/Sources/GGVideoPicker.swift
+@@ -0,0 +1,134 @@
++import Foundation
++import UIKit
++import PhotosUI
++import UniformTypeIdentifiers
++
++/// Owns one picker until both its dismissal and the file copy have completed.
++@MainActor
++final class GGVideoPicker: NSObject, PHPickerViewControllerDelegate, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
++    enum Source { case photos, files }
++    private var completion: ((Result<GGVideoSelection?, Error>) -> Void)?
++    private weak var controller: UIViewController?
++    private var progress: Progress?
++    private var dismissed = false
++    private var selected = false
++    private var pending: Result<GGVideoSelection?, Error>?
++
++    init(completion: @escaping (Result<GGVideoSelection?, Error>) -> Void) {
++        self.completion = completion
++    }
++
++    func present(_ source: Source, from host: UIViewController) {
++        guard completion != nil, controller == nil, host.presentedViewController == nil else {
++            cancel()
++            return
++        }
++        let picker: UIViewController
++        switch source {
++        case .photos:
++            var configuration = PHPickerConfiguration()
++            configuration.filter = .videos
++            configuration.selectionLimit = 1
++            configuration.preferredAssetRepresentationMode = .current
++            let photos = PHPickerViewController(configuration: configuration)
++            photos.delegate = self
++            picker = photos
++        case .files:
++            let files = UIDocumentPickerViewController(forOpeningContentTypes: [.movie, .video], asCopy: true)
++            files.allowsMultipleSelection = false
++            files.delegate = self
++            picker = files
++        }
++        controller = picker
++        picker.presentationController?.delegate = self
++        host.present(picker, animated: true)
++    }
++
++    func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
++        guard !selected, completion != nil else { return }
++        selected = true
++        dismiss(picker)
++        guard let provider = results.first?.itemProvider else { receive(.success(nil)); return }
++        let movie = UTType.movie.identifier
++        guard provider.hasItemConformingToTypeIdentifier(movie) else {
++            receive(.failure(GGVideoImportError.unavailable))
++            return
++        }
++        progress = provider.loadFileRepresentation(forTypeIdentifier: movie) { [weak self] url, error in
++            // The provider deletes its file when this callback returns. Copy it here,
++            // before dispatching the result to the main queue or starting AVPlayer.
++            let result: Result<GGVideoSelection?, Error>
++            if let url {
++                result = Result { try GGVideoStore.copy(url) }
++            } else {
++                result = .failure(error ?? GGVideoImportError.unavailable)
++            }
++            DispatchQueue.main.async { [weak self] in
++                if let self { self.receive(result) }
++                else if case let .success(selection?) = result { GGVideoStore.remove(selection) }
++            }
++        }
++    }
++
++    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
++        guard !selected, completion != nil else { return }
++        selected = true
++        dismiss(controller)
++        guard let url = urls.first else { receive(.success(nil)); return }
++        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
++            let result: Result<GGVideoSelection?, Error> = Result { try GGVideoStore.copy(url) }
++            DispatchQueue.main.async { [weak self] in
++                if let self { self.receive(result) }
++                else if case let .success(selection?) = result { GGVideoStore.remove(selection) }
++            }
++        }
++    }
++
++    func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
++        guard !selected, completion != nil else { return }
++        selected = true
++        dismiss(controller)
++        receive(.success(nil))
++    }
++
++    func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
++        dismissed = true
++        if !selected { selected = true; receive(.success(nil)) }
++        else { flush() }
++    }
++
++    private func dismiss(_ picker: UIViewController) {
++        picker.dismiss(animated: true) { [weak self] in
++            self?.dismissed = true
++            self?.flush()
++        }
++    }
++
++    private func receive(_ result: Result<GGVideoSelection?, Error>) {
++        guard completion != nil else {
++            if case let .success(selection?) = result { GGVideoStore.remove(selection) }
++            return
++        }
++        progress = nil
++        pending = result
++        flush()
++    }
++
++    private func flush() {
++        guard dismissed, let pending, let completion else { return }
++        self.pending = nil
++        self.completion = nil
++        completion(pending)
++    }
++
++    func cancel() {
++        let callback = completion
++        completion = nil
++        progress?.cancel()
++        progress = nil
++        if case let .success(selection?)? = pending { GGVideoStore.remove(selection) }
++        pending = nil
++        controller?.dismiss(animated: false)
++        callback?(.success(nil))
++    }
++}
+diff --git a/Ghostgram/Features/Video/Sources/GGVideoPlayerController.swift b/Ghostgram/Features/Video/Sources/GGVideoPlayerController.swift
+new file mode 100644
+--- /dev/null
++++ b/Ghostgram/Features/Video/Sources/GGVideoPlayerController.swift
+@@ -0,0 +1,18 @@
++import UIKit
++import AVKit
++
++@MainActor
++final class GGVideoPlayerController: AVPlayerViewController {
++    var appeared: (() -> Void)?
++    var disappeared: (() -> Void)?
++
++    override func viewDidAppear(_ animated: Bool) {
++        super.viewDidAppear(animated)
++        appeared?()
++    }
++
++    override func viewDidDisappear(_ animated: Bool) {
++        super.viewDidDisappear(animated)
++        disappeared?()
++    }
++}
+diff --git a/Ghostgram/Features/Video/Sources/GGVideoSession.swift b/Ghostgram/Features/Video/Sources/GGVideoSession.swift
+new file mode 100644
+--- /dev/null
++++ b/Ghostgram/Features/Video/Sources/GGVideoSession.swift
+@@ -0,0 +1,293 @@
++import Foundation
++import UIKit
++import Combine
++import AVFoundation
++import AVKit
++import SwiftSignalKit
++import TelegramAudio
++
++/// Retained by the feature while PiP is active, including after the library screen is closed.
++@MainActor
++final class GGVideoSession: NSObject, ObservableObject, AVPlayerViewControllerDelegate {
++    let account: Int64
++    @Published private(set) var selection: GGVideoSelection?
++    @Published private(set) var importing = false
++    @Published private(set) var pipActive = false
++    @Published private(set) var invalidated = false
++    @Published var problem: String?
++    var presentPlayer: ((UIViewController) -> Bool)?
++    var finishedInBackground: (() -> Void)?
++    weak var libraryHost: UIViewController?
++
++    private let audio: ManagedAudioSession
++    private let engine = AVPlayer()
++    private var ownedSelection: GGVideoSelection?
++    private var controller: GGVideoPlayerController?
++    private var lease: Disposable?
++    private var audioGeneration: UInt = 0
++    private var awaitingAudio = false
++    private var selectionTicket: UUID?
++    private var pipStarting = false
++    private var restoration: ((Bool) -> Void)?
++    private var restorationID: UUID?
++    private var playerVisible = false
++    private var ended = false
++    private var status: NSKeyValueObservation?
++    private var playback: NSKeyValueObservation?
++    private var endObserver: NSObjectProtocol?
++    private var failureObserver: NSObjectProtocol?
++
++    init(account: Int64, audio: ManagedAudioSession) {
++        self.account = account
++        self.audio = audio
++        super.init()
++        playback = engine.observe(\.timeControlStatus, options: [.new]) { [weak self] _, _ in
++            DispatchQueue.main.async { [weak self] in self?.playbackChanged() }
++        }
++    }
++
++    deinit {
++        engine.pause()
++        lease?.dispose()
++        if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
++        if let failureObserver { NotificationCenter.default.removeObserver(failureObserver) }
++        if let ownedSelection { GGVideoStore.remove(ownedSelection) }
++    }
++
++    var canKeepPlaying: Bool { pipStarting || pipActive || restoration != nil }
++    var hasVideo: Bool { selection != nil && !invalidated }
++
++    func beginSelection() -> UUID? {
++        guard !invalidated, !importing else { return nil }
++        let ticket = UUID()
++        selectionTicket = ticket
++        importing = true
++        problem = nil
++        return ticket
++    }
++
++    func accept(_ result: Result<GGVideoSelection?, Error>, ticket: UUID) {
++        guard !invalidated, selectionTicket == ticket else {
++            if case let .success(selection?) = result { GGVideoStore.remove(selection) }
++            return
++        }
++        selectionTicket = nil
++        importing = false
++        switch result {
++        case .success(nil): break
++        case let .success(selection?): install(selection)
++        case .failure: problem = "Не удалось открыть видео. Проверь, что файл доступен на iPhone, и попробуй ещё раз."
++        }
++    }
++
++    private func install(_ next: GGVideoSelection) {
++        pause()
++        removeItemObservers()
++        engine.replaceCurrentItem(with: nil)
++        if let ownedSelection { GGVideoStore.remove(ownedSelection) }
++        ownedSelection = next
++        selection = next
++        ended = false
++        let item = AVPlayerItem(url: next.url)
++        status = item.observe(\.status, options: [.new]) { [weak self] item, _ in
++            DispatchQueue.main.async { [weak self] in
++                guard let self, self.engine.currentItem === item else { return }
++                if item.status == .failed { self.fail() }
++            }
++        }
++        endObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification, object: item, queue: .main) { [weak self, weak item] _ in
++            DispatchQueue.main.async { [weak self, weak item] in
++                guard let self, let item, self.engine.currentItem === item else { return }
++                self.ended = true
++                self.pause()
++            }
++        }
++        failureObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.failedToPlayToEndTimeNotification, object: item, queue: .main) { [weak self, weak item] _ in
++            DispatchQueue.main.async { [weak self, weak item] in
++                guard let self, let item, self.engine.currentItem === item else { return }
++                self.fail()
++            }
++        }
++        engine.replaceCurrentItem(with: item)
++        show()
++    }
++
++    func show() {
++        guard hasVideo else { return }
++        let player = playerController()
++        if !playerVisible && player.presentingViewController == nil {
++            guard presentPlayer?(player) == true else {
++                pause()
++                problem = "Не удалось открыть плеер. Открой раздел «Видеоплеер» ещё раз."
++                return
++            }
++        }
++        requestAudio()
++    }
++
++    func libraryClosed() {
++        libraryHost = nil
++        if !canKeepPlaying { finishedInBackground?() }
++    }
++
++    func pause() {
++        audioGeneration &+= 1
++        awaitingAudio = false
++        engine.pause()
++        let old = lease
++        lease = nil
++        old?.dispose()
++    }
++
++    private func requestAudio() {
++        guard hasVideo, !awaitingAudio else { return }
++        if lease != nil { engine.play(); return }
++        awaitingAudio = true
++        engine.pause()
++        audioGeneration &+= 1
++        let generation = audioGeneration
++        lease = audio.push(audioSessionType: .play(mixWithOthers: false), activate: { [weak self] _ in
++            DispatchQueue.main.async { [weak self] in
++                guard let self, !self.invalidated, self.audioGeneration == generation else { return }
++                self.awaitingAudio = false
++                if self.ended { self.engine.seek(to: .zero); self.ended = false }
++                self.engine.play()
++            }
++        }, deactivate: { [weak self] _ in
++            DispatchQueue.main.async { [weak self] in
++                guard let self, self.audioGeneration == generation else { return }
++                self.pause()
++            }
++            return .complete()
++        })
++    }
++
++    private func playbackChanged() {
++        guard !invalidated, hasVideo else { return }
++        if engine.timeControlStatus == .paused {
++            if !awaitingAudio && lease != nil { pause() }
++        } else if lease == nil {
++            requestAudio()
++        }
++    }
++
++    private func playerController() -> GGVideoPlayerController {
++        if let controller { return controller }
++        let player = GGVideoPlayerController()
++        player.player = engine
++        player.delegate = self
++        player.allowsPictureInPicturePlayback = true
++        player.canStartPictureInPictureAutomaticallyFromInline = true
++        player.modalPresentationStyle = .fullScreen
++        player.appeared = { [weak self] in
++            guard let self else { return }
++            self.playerVisible = true
++            self.finishRestoration(true)
++        }
++        player.disappeared = { [weak self] in
++            guard let self else { return }
++            self.playerVisible = false
++            if !self.canKeepPlaying { self.pause() }
++        }
++        controller = player
++        return player
++    }
++
++    private func fail() {
++        pause()
++        problem = "Видео не воспроизводится. Попробуй MP4 или MOV с кодеком, который поддерживает iPhone."
++    }
++
++    private func removeItemObservers() {
++        status = nil
++        if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
++        if let failureObserver { NotificationCenter.default.removeObserver(failureObserver) }
++        endObserver = nil
++        failureObserver = nil
++    }
++
++    func invalidate() {
++        guard !invalidated else { return }
++        invalidated = true
++        selectionTicket = nil
++        importing = false
++        finishRestoration(false)
++        pause()
++        pipActive = false
++        pipStarting = false
++        removeItemObservers()
++        controller?.allowsPictureInPicturePlayback = false
++        controller?.player = nil
++        controller?.appeared = nil
++        controller?.disappeared = nil
++        controller?.dismiss(animated: false)
++        controller = nil
++        engine.replaceCurrentItem(with: nil)
++        if let ownedSelection { GGVideoStore.remove(ownedSelection) }
++        ownedSelection = nil
++        selection = nil
++        presentPlayer = nil
++        finishedInBackground = nil
++    }
++
++    func playerViewControllerWillStartPictureInPicture(_ playerViewController: AVPlayerViewController) {
++        guard !invalidated else { return }
++        pipStarting = true
++    }
++
++    func playerViewControllerDidStartPictureInPicture(_ playerViewController: AVPlayerViewController) {
++        guard !invalidated else { return }
++        pipStarting = false
++        pipActive = true
++    }
++
++    func playerViewController(_ playerViewController: AVPlayerViewController, failedToStartPictureInPictureWithError error: Error) {
++        guard !invalidated else { return }
++        pipStarting = false
++        pipActive = false
++        problem = "Не удалось включить «Картинку в картинке». Дождись начала видео и повтори через кнопку PiP в плеере."
++        if !playerVisible { pause() }
++    }
++
++    func playerViewControllerShouldAutomaticallyDismissAtPictureInPictureStart(_ playerViewController: AVPlayerViewController) -> Bool { true }
++
++    func playerViewControllerDidStopPictureInPicture(_ playerViewController: AVPlayerViewController) {
++        guard !invalidated else { return }
++        pipStarting = false
++        pipActive = false
++        if !playerVisible && restoration == nil {
++            pause()
++            if libraryHost?.viewIfLoaded?.window == nil { finishedInBackground?() }
++        }
++    }
++
++    func playerViewController(_ playerViewController: AVPlayerViewController,
++        restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void) {
++        guard !invalidated, let controller, let presentPlayer else { completionHandler(false); return }
++        if playerVisible { completionHandler(true); return }
++        finishRestoration(false)
++        let id = UUID()
++        restorationID = id
++        restoration = completionHandler
++        guard presentPlayer(controller) else { restorationFailed(); return }
++        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
++            guard let self, self.restorationID == id else { return }
++            self.restorationFailed()
++        }
++    }
++
++    private func restorationFailed() {
++        finishRestoration(false)
++        if !playerVisible && !canKeepPlaying {
++            pause()
++            if libraryHost?.viewIfLoaded?.window == nil { finishedInBackground?() }
++        }
++    }
++
++    private func finishRestoration(_ restored: Bool) {
++        let completion = restoration
++        restoration = nil
++        restorationID = nil
++        completion?(restored)
++    }
++}
+diff --git a/Ghostgram/Features/Video/Sources/GGVideoStore.swift b/Ghostgram/Features/Video/Sources/GGVideoStore.swift
+new file mode 100644
+--- /dev/null
++++ b/Ghostgram/Features/Video/Sources/GGVideoStore.swift
+@@ -0,0 +1,59 @@
++import Foundation
++
++struct GGVideoSelection {
++    let url: URL
++    let title: String
++    let root: URL
++}
++
++enum GGVideoImportError: Error { case unavailable, notAFile }
++
++/// Keeps a private copy while AVPlayer or PiP uses a picked document.
++enum GGVideoStore {
++    static var directory: URL {
++        FileManager.default.temporaryDirectory.appendingPathComponent("GhostgramVideoSessions", isDirectory: true)
++    }
++
++    static func copy(_ source: URL, into root: URL = directory) throws -> GGVideoSelection {
++        guard source.isFileURL, root.isFileURL else { throw GGVideoImportError.notAFile }
++        #if canImport(UIKit)
++        let access = source.startAccessingSecurityScopedResource()
++        defer { if access { source.stopAccessingSecurityScopedResource() } }
++        var coordinationError: NSError?
++        var result: Result<GGVideoSelection, Error>?
++        NSFileCoordinator().coordinate(readingItemAt: source, options: [], error: &coordinationError) { url in
++            result = Result { try copyFile(url, into: root) }
++        }
++        if let result { return try result.get() }
++        throw coordinationError ?? NSError(domain: "GhostgramVideo", code: 1)
++        #else
++        return try copyFile(source, into: root)
++        #endif
++    }
++
++    private static func copyFile(_ source: URL, into root: URL) throws -> GGVideoSelection {
++        let values = try source.resourceValues(forKeys: [.isRegularFileKey])
++        guard values.isRegularFile == true else { throw GGVideoImportError.notAFile }
++        let folder = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
++        let suffix = source.pathExtension.lowercased()
++        let validSuffix = !suffix.isEmpty && suffix.count <= 12 && suffix.unicodeScalars.allSatisfy { CharacterSet.alphanumerics.contains($0) }
++        let target = folder.appendingPathComponent("video").appendingPathExtension(validSuffix ? suffix : "mov")
++        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
++        do {
++            try FileManager.default.copyItem(at: source, to: target)
++            return GGVideoSelection(url: target, title: source.deletingPathExtension().lastPathComponent, root: root)
++        } catch {
++            try? FileManager.default.removeItem(at: folder)
++            throw error
++        }
++    }
++
++    static func remove(_ selection: GGVideoSelection) {
++        let folder = selection.url.deletingLastPathComponent().standardizedFileURL
++        let parent = folder.deletingLastPathComponent().standardizedFileURL
++        guard selection.url.isFileURL, selection.root.isFileURL,
++              parent.path == selection.root.standardizedFileURL.path,
++              UUID(uuidString: folder.lastPathComponent) != nil else { return }
++        try? FileManager.default.removeItem(at: folder)
++    }
++}
+diff --git a/Ghostgram/Features/Video/Sources/GGVideoView.swift b/Ghostgram/Features/Video/Sources/GGVideoView.swift
+new file mode 100644
+--- /dev/null
++++ b/Ghostgram/Features/Video/Sources/GGVideoView.swift
+@@ -0,0 +1,127 @@
++import SwiftUI
++import AVKit
++
++struct GGVideoView: View {
++    @ObservedObject var session: GGVideoSession
++    let photos: () -> Void
++    let files: () -> Void
++    let close: () -> Void
++    @Environment(\.colorScheme) private var scheme
++    private let accent = Color(red: 0.48, green: 0.42, blue: 0.95)
++
++    var body: some View {
++        ZStack {
++            LinearGradient(colors: scheme == .dark
++                ? [Color(red: 0.12, green: 0.10, blue: 0.22), Color(red: 0.035, green: 0.04, blue: 0.07)]
++                : [Color(red: 0.88, green: 0.85, blue: 0.99), Color(red: 0.97, green: 0.97, blue: 0.99)],
++                startPoint: .topTrailing, endPoint: .bottomLeading).ignoresSafeArea()
++            ScrollView {
++                VStack(alignment: .leading, spacing: 24) {
++                    HStack {
++                        VStack(alignment: .leading, spacing: 4) {
++                            Text("GHOSTGRAM").font(.caption2.bold()).tracking(2).foregroundColor(.secondary)
++                            Text("Видеоплеер").font(.largeTitle.bold()).tracking(-1)
++                        }
++                        Spacer(minLength: 8)
++                        Button(action: close) {
++                            Image(systemName: "xmark").font(.body.weight(.medium))
++                                .frame(width: 44, height: 44).videoGlass(22)
++                        }.accessibilityLabel("Вернуться в Ghostgram")
++                    }
++                    hero
++                    if session.importing {
++                        HStack(spacing: 12) {
++                            ProgressView()
++                            Text("Подготавливаю видео…").font(.subheadline)
++                        }.padding(20).frame(maxWidth: .infinity, alignment: .leading).videoGlass(24)
++                        Text("Если видео хранится в iCloud, сначала дождись его загрузки.")
++                            .font(.footnote).foregroundColor(.secondary)
++                    }
++                    if session.hasVideo, let selection = session.selection {
++                        Button { session.show() } label: {
++                            HStack(spacing: 14) {
++                                Image(systemName: session.pipActive ? "pip.fill" : "play.fill")
++                                    .font(.title3).foregroundColor(.white)
++                                    .frame(width: 50, height: 50)
++                                    .background(accent, in: RoundedRectangle(cornerRadius: 17))
++                                VStack(alignment: .leading, spacing: 5) {
++                                    Text(selection.title).font(.headline).lineLimit(2)
++                                    Text(session.pipActive ? "Играет в маленьком окне" : "Продолжить просмотр")
++                                        .font(.caption).foregroundColor(.secondary)
++                                }
++                                Spacer(minLength: 0)
++                                Image(systemName: "arrow.up.right").foregroundColor(.secondary)
++                            }.padding(17).contentShape(Rectangle()).videoGlass(28)
++                        }.disabled(session.importing)
++                    }
++                    VStack(alignment: .leading, spacing: 16) {
++                        Text("Открыть видео").font(.title3.bold())
++                        source("photo.on.rectangle.angled", "Из «Фото»", "Ролики и записи экрана", action: photos)
++                        source("folder", "Из «Файлов»", "На iPhone или в iCloud Drive", action: files)
++                    }.disabled(session.importing || session.invalidated)
++                    instructions
++                }
++                .frame(maxWidth: 580, alignment: .leading)
++                .padding(.horizontal, 22).padding(.vertical, 18)
++                .frame(maxWidth: .infinity)
++            }
++        }
++        .buttonStyle(.plain).tint(accent)
++        .alert("Видеоплеер", isPresented: Binding(get: { session.problem != nil },
++            set: { if !$0 { session.problem = nil } })) {
++            Button("Понятно") { session.problem = nil }
++        } message: { Text(session.problem ?? "") }
++    }
++
++    private var hero: some View {
++        VStack(alignment: .leading, spacing: 18) {
++            HStack {
++                Image(systemName: "play.rectangle.on.rectangle.fill")
++                    .font(.system(size: 48, weight: .light)).foregroundColor(accent)
++                Spacer()
++                Label("PiP", systemImage: "pip.enter").font(.caption.bold())
++                    .padding(.horizontal, 12).padding(.vertical, 8).videoGlass(16)
++            }
++            Text("Видео с тобой").font(.title.bold()).tracking(-0.7)
++            Text("Смотри в Ghostgram или сверни видео в маленькое окно поверх других приложений.")
++                .font(.subheadline).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
++        }.padding(24).frame(maxWidth: .infinity, alignment: .leading).videoGlass(32)
++    }
++
++    private func source(_ icon: String, _ title: String, _ note: String, action: @escaping () -> Void) -> some View {
++        Button(action: action) {
++            HStack(spacing: 14) {
++                Image(systemName: icon).font(.title3).foregroundColor(accent)
++                    .frame(width: 48, height: 48)
++                    .background(accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 16))
++                VStack(alignment: .leading, spacing: 4) {
++                    Text(title).font(.headline)
++                    Text(note).font(.caption).foregroundColor(.secondary)
++                }
++                Spacer()
++                Image(systemName: "chevron.right").font(.caption).foregroundColor(.secondary)
++            }.padding(16).contentShape(Rectangle()).videoGlass(25)
++        }.multilineTextAlignment(.leading)
++    }
++
++    private var instructions: some View {
++        VStack(alignment: .leading, spacing: 12) {
++            Label("Картинка в картинке", systemImage: "pip").font(.headline)
++            Text("Открой видео, начни просмотр и нажми кнопку PiP в плеере. После этого можно вернуться в чат или выйти на домашний экран.")
++                .font(.subheadline).foregroundColor(.secondary)
++            if !AVPictureInPictureController.isPictureInPictureSupported() {
++                Text("На этом устройстве iOS не поддерживает PiP.").font(.footnote).foregroundColor(.secondary)
++            }
++            Text("Подойдут MP4, MOV и другие форматы, которые воспроизводит iPhone. Копия выбранного видео удалится после закрытия раздела и PiP или при смене аккаунта.")
++                .font(.footnote).foregroundColor(.secondary)
++        }.padding(20).videoGlass(27)
++    }
++}
++
++private extension View {
++    func videoGlass(_ radius: CGFloat) -> some View {
++        background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
++            .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous)
++                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75))
++    }
++}
 diff --git a/Ghostgram/GGCore/Sources/Core/GGCore.swift b/Ghostgram/GGCore/Sources/Core/GGCore.swift
 --- a/Ghostgram/GGCore/Sources/Core/GGCore.swift
 +++ b/Ghostgram/GGCore/Sources/Core/GGCore.swift

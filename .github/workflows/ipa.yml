@@ -37,6 +37,8 @@ jobs:
           git apply --check ../Assistant.patch
           git apply ../Assistant.patch
           grep -F 'GGMusicModule.register()' Ghostgram/Features/Sources/GGFeatures.swift
+          grep -F 'GGVideoModule.register()' Ghostgram/Features/Sources/GGFeatures.swift
+          xcrun swiftc -frontend -parse Ghostgram/Features/Video/Sources/*.swift
           grep -F 'SFSafariViewController(url: page.url' Ghostgram/Features/Music/Sources/GGMusicYandexBrowser.swift
           grep -F 'NSAppleMusicUsageDescription' Telegram/BUILD
           test "$(grep -c 'ggWebPushCompletion(' Ghostgram/Features/SideloadPush/Sources/GGWebPushRegistrar.swift)" = 3
@@ -83,6 +85,9 @@ jobs:
       - name: Check new music screens against iOS SDK
         working-directory: source
         run: python3 ../preflight_music.py
+      - name: Check video player against iOS SDK
+        working-directory: source
+        run: python3 ../preflight_video.py
       - name: Configure permitted App Group
         working-directory: source
         run: python3 ../fix_profile_group.py
@@ -132,7 +137,7 @@ jobs:
               assert 'audio' in data.get('UIBackgroundModes', [])
               assert data.get('NSAppleMusicUsageDescription')
               assert root + 'Frameworks/GGXrayCore.framework/GGXrayCore' in z.namelist()
-              missing = {b'https://openrouter.ai/api/v1/chat/completions', b'sideloadPush.localKeepAlive', b'notifications.avatarAttachment', b'sideloadPush.nativeNotificationsRestored', b'notifications.instantKeepAlive'}
+              missing = {b'https://openrouter.ai/api/v1/chat/completions', b'sideloadPush.localKeepAlive', b'notifications.avatarAttachment', b'sideloadPush.nativeNotificationsRestored', b'notifications.instantKeepAlive', b'video.open', b'GhostgramVideoSessions', b'GGVideoSession'}
               for n in z.namelist():
                   if n.startswith(root) and z.getinfo(n).file_size > 100000:
                       payload = z.read(n)
