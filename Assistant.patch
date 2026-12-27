@@ -840,12 +840,13 @@ new file mode 100644
 diff --git a/Ghostgram/Features/BUILD b/Ghostgram/Features/BUILD
 --- a/Ghostgram/Features/BUILD
 +++ b/Ghostgram/Features/BUILD
-@@ -32,6 +32,8 @@
+@@ -32,6 +32,9 @@
          "//Ghostgram/Features/RegDate:GGRegDate",
          # OWN1108-C: «Скачивание из TikTok»
          "//Ghostgram/Features/TikTok:GGTikTok",
 +        # GhostGram v2: Sideload Push (Local Keep-Alive + Telegram Web Push token_type=10)
 +        "//Ghostgram/Features/SideloadPush:GGSideloadPush",
++        "//Ghostgram/Features/Music:GGMusic",
      ],
      visibility = [
          "//visibility:public",
@@ -3155,6 +3156,1268 @@ diff --git a/Ghostgram/Features/Messages/Sources/Menu/GGMessagesMenu.swift b/Gho
          GGMenuRegistry.register(GGMenuRow(id: "notifications.pinned", section: section, order: 100, title: { GGStrings.Notifications.Menu.pinned }, kind: .choice(.global(GGMessagesSettings.pinnedNotifications), options: options)))
          GGMenuRegistry.register(GGMenuRow(id: "notifications.mentions", section: section, order: 200, title: { GGStrings.Notifications.Menu.mentions }, kind: .choice(.global(GGMessagesSettings.mentionNotifications), options: options)))
          GGMenuRegistry.register(tab: GGMenuTabDescriptor(id: GGMessagesMenu.exceptionsTab, parent: .category(.messages), title: { GGStrings.Notifications.Exceptions.title }, makeScreen: { context in
+diff --git a/Ghostgram/Features/Music/BUILD b/Ghostgram/Features/Music/BUILD
+new file mode 100644
+--- /dev/null
++++ b/Ghostgram/Features/Music/BUILD
+@@ -0,0 +1,16 @@
++load("@build_bazel_rules_swift//swift:swift.bzl", "swift_library")
++
++swift_library(
++    name = "GGMusic",
++    module_name = "GGMusic",
++    srcs = glob(["Sources/**/*.swift"]),
++    deps = [
++        "//Ghostgram/GGCore:GGCore",
++        "//Ghostgram/GGSettingsUI:GGSettingsUI",
++        "//submodules/AccountContext:AccountContext",
++        "//submodules/SSignalKit/SwiftSignalKit:SwiftSignalKit",
++        "//submodules/TelegramAudio:TelegramAudio",
++        "//submodules/TelegramCore:TelegramCore",
++    ],
++    visibility = ["//visibility:public"],
++)
+diff --git a/Ghostgram/Features/Music/Sources/GGMusicCatalog.swift b/Ghostgram/Features/Music/Sources/GGMusicCatalog.swift
+new file mode 100644
+--- /dev/null
++++ b/Ghostgram/Features/Music/Sources/GGMusicCatalog.swift
+@@ -0,0 +1,126 @@
++import Foundation
++
++/// Only the service homepage and validated album bookmarks can start a Yandex session.
++struct GGYandexMusicPage: Equatable {
++    static let home = GGYandexMusicPage(url: URL(string: "https://music.yandex.ru/")!)
++    let url: URL
++    fileprivate init(url: URL) { self.url = url }
++}
++
++/// Album bookmarks are navigation targets. They are never passed to the audio engine.
++struct GGMusicBookmark: Identifiable, Equatable {
++    enum Destination: Equatable {
++        case insideGhostgram(GGYandexMusicPage)
++        case system(URL)
++    }
++    let destination: Destination
++    var url: URL {
++        switch destination {
++        case let .insideGhostgram(page): return page.url
++        case let .system(url): return url
++        }
++    }
++    var isInApp: Bool {
++        if case .insideGhostgram = destination { return true }
++        return false
++    }
++    let name: String
++    let service: String
++    var id: String { url.absoluteString }
++
++    init?(_ input: String, title: String) {
++        let raw = input.trimmingCharacters(in: .whitespacesAndNewlines)
++        guard raw.utf8.count <= 2048, let parts = URLComponents(string: raw),
++              parts.scheme?.lowercased() == "https", let host = parts.host?.lowercased(),
++              parts.user == nil, parts.password == nil, parts.port == nil else { return nil }
++        let segments = parts.percentEncodedPath.split(separator: "/").map(String.init)
++        let path: String
++        let catalogID: String
++        let yandex: Bool
++        switch host {
++        case "music.yandex.ru", "music.yandex.com", "music.yandex.kz", "music.yandex.by":
++            guard segments.count == 2, segments[0] == "album", Self.numeric(segments[1]) else { return nil }
++            service = "Яндекс Музыка"
++            yandex = true
++            catalogID = segments[1]
++            path = "/album/" + catalogID
++        case "open.spotify.com":
++            let pieces = segments.first?.hasPrefix("intl-") == true ? Array(segments.dropFirst()) : segments
++            guard pieces.count == 2, pieces[0] == "album", pieces[1].utf8.count == 22,
++                  pieces[1].utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) })
++            else { return nil }
++            service = "Spotify"
++            yandex = false
++            catalogID = pieces[1]
++            path = "/album/" + catalogID
++        case "music.apple.com":
++            guard (3...4).contains(segments.count), segments[0].utf8.count == 2,
++                  segments[0].utf8.allSatisfy({ (97...122).contains($0) }),
++                  segments[1] == "album", let number = segments.last, Self.numeric(number) else { return nil }
++            service = "Apple Music"
++            yandex = false
++            catalogID = number
++            path = "/" + segments[0] + "/album/" + catalogID
++        default:
++            return nil
++        }
++        guard let target = URL(string: "https://" + host + path) else { return nil }
++        destination = yandex ? .insideGhostgram(GGYandexMusicPage(url: target)) : .system(target)
++        let cleaned = title.trimmingCharacters(in: .whitespacesAndNewlines)
++        name = cleaned.isEmpty ? "Альбом " + catalogID : String(cleaned.prefix(72))
++    }
++
++    private static func numeric(_ value: String) -> Bool {
++        (1...20).contains(value.utf8.count) && value.utf8.allSatisfy { (48...57).contains($0) }
++    }
++}
++
++struct GGMusicShelf {
++    private let store: UserDefaults
++    private let key: String
++    private(set) var items: [GGMusicBookmark]
++
++    init(account: Int64, store: UserDefaults = .standard) {
++        self.store = store
++        key = "gg.music.albums.v1." + String(account)
++        let rows = store.array(forKey: key) as? [[String: String]] ?? []
++        items = rows.prefix(100).compactMap { GGMusicBookmark($0["link"] ?? "", title: $0["name"] ?? "") }
++    }
++
++    @discardableResult
++    mutating func save(_ item: GGMusicBookmark) -> Bool {
++        guard items.count < 100 || items.contains(where: { $0.id == item.id }) else { return false }
++        items.removeAll { $0.id == item.id }
++        items.insert(item, at: 0)
++        persist()
++        return true
++    }
++
++    mutating func remove(_ item: GGMusicBookmark) {
++        items.removeAll { $0.id == item.id }
++        persist()
++    }
++
++    func erase() {
++        store.removeObject(forKey: key)
++    }
++
++    private func persist() {
++        store.set(items.map { ["link": $0.id, "name": $0.name] }, forKey: key)
++    }
++}
++
++/// Only selections received from iOS pickers are eligible for playback.
++enum GGMusicSource {
++    static func accepts(_ url: URL, fromLibrary: Bool) -> Bool {
++        if fromLibrary && url.scheme?.lowercased() == "ipod-library" { return true }
++        guard url.isFileURL, (url.host ?? "").isEmpty else { return false }
++        return ["aac", "aif", "aiff", "alac", "caf", "flac", "m4a", "mp3", "wav"].contains(url.pathExtension.lowercased())
++    }
++
++    static func time(_ seconds: Double) -> String {
++        let value = seconds.isFinite ? Int(max(0, min(seconds, 8640000))) : 0
++        let tail = String(format: "%02d", value % 60)
++        return String(value / 60) + ":" + tail
++    }
++}
+diff --git a/Ghostgram/Features/Music/Sources/GGMusicGlass.swift b/Ghostgram/Features/Music/Sources/GGMusicGlass.swift
+new file mode 100644
+--- /dev/null
++++ b/Ghostgram/Features/Music/Sources/GGMusicGlass.swift
+@@ -0,0 +1,127 @@
++import SwiftUI
++import UIKit
++
++enum GGMusicStyle {
++    static let lime = Color(red: 0.79, green: 0.95, blue: 0.49)
++    static let gold = Color(red: 0.96, green: 0.82, blue: 0.45)
++    static let ink = Color(red: 0.07, green: 0.12, blue: 0.09)
++    static let accent = Color(UIColor { traits in
++        traits.userInterfaceStyle == .dark
++            ? UIColor(red: 0.79, green: 0.95, blue: 0.49, alpha: 1)
++            : UIColor(red: 0.12, green: 0.4, blue: 0.28, alpha: 1)
++    })
++}
++
++private struct GGMusicGlass: ViewModifier {
++    @Environment(\.accessibilityReduceTransparency) private var solid
++    let radius: CGFloat
++
++    @ViewBuilder func body(content: Content) -> some View {
++        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
++        if solid {
++            content.background(Color(uiColor: .secondarySystemBackground), in: shape)
++        } else if #available(iOS 26.0, *) {
++            content.glassEffect(.regular, in: shape)
++        } else {
++            content.background(.ultraThinMaterial, in: shape)
++                .overlay(shape.strokeBorder(Color.primary.opacity(0.13), lineWidth: 0.7))
++        }
++    }
++}
++
++extension View {
++    func musicGlass(_ radius: CGFloat) -> some View {
++        modifier(GGMusicGlass(radius: radius))
++    }
++}
++
++struct GGMusicCover: View {
++    let image: UIImage?
++    let light: Bool
++    var large = false
++
++    var body: some View {
++        GeometryReader { geo in
++            let side = geo.size.width
++            if let image {
++                Image(uiImage: image).resizable().scaledToFill().frame(width: side, height: side)
++            } else {
++                ZStack(alignment: .topLeading) {
++                    LinearGradient(colors: light ? [Color(red: 0.85, green: 0.86, blue: 0.72), Color(red: 0.28, green: 0.48, blue: 0.45)]
++                                                 : [Color(red: 0.17, green: 0.22, blue: 0.26), Color(red: 0.06, green: 0.09, blue: 0.12), .gray],
++                                   startPoint: .topLeading, endPoint: .bottomTrailing)
++                    Canvas { context, size in
++                        let middle = CGPoint(x: side * 0.76, y: side * (light ? 0.25 : 0.72))
++                        if light {
++                            let sun = CGRect(x: middle.x - side / 2, y: middle.y - side / 2, width: side, height: side)
++                            context.fill(Path(ellipseIn: sun), with: .color(.yellow.opacity(0.47)))
++                        } else {
++                            for n in 0..<28 {
++                                let r = (0.155 + CGFloat(n) * 0.015) * side
++                                let circle = CGRect(x: middle.x - r, y: middle.y - r, width: 2 * r, height: 2 * r)
++                                context.stroke(Path(ellipseIn: circle), with: .color(.white.opacity(0.12)), lineWidth: max(side / 300, 0.5))
++                            }
++                            let r = side * 0.14
++                            let label = CGRect(x: middle.x - r, y: middle.y - r, width: r * 2, height: r * 2)
++                            context.fill(Path(ellipseIn: label), with: .radialGradient(
++                                Gradient(colors: [Color(red: 0.97, green: 0.73, blue: 0.48), Color(red: 0.55, green: 0.24, blue: 0.19)]),
++                                center: CGPoint(x: middle.x - r / 3, y: middle.y - r / 3), startRadius: 0, endRadius: 1.4 * r
++                            ))
++                        }
++                    }
++                    if side > 90 {
++                        VStack(alignment: .leading) {
++                            Text(light ? "SOFT\nLIGHT" : "AFTER\nHOURS")
++                                .font(.system(size: side * 0.138, weight: .heavy)).lineSpacing(-side * 0.018)
++                            Spacer()
++                            Text(large ? "GHOSTGRAM  /  MUSIC" : "G  /  M")
++                                .font(.system(size: max(side * 0.026, 8), weight: .bold)).tracking(1.5)
++                        }
++                        .foregroundColor(light ? GGMusicStyle.ink : Color(red: 0.97, green: 0.86, blue: 0.7))
++                        .padding(side * 0.08)
++                    }
++                }.frame(width: side, height: side)
++            }
++        }
++        .aspectRatio(1, contentMode: .fit)
++        .clipShape(RoundedRectangle(cornerRadius: large ? 30 : 16, style: .continuous))
++        .accessibilityHidden(true)
++    }
++}
++
++struct GGMusicWave: View {
++    var body: some View {
++        VStack(alignment: .leading, spacing: 10) {
++            Text("НА ТВОЕЙ ЧАСТОТЕ").font(.caption2.bold()).tracking(1.5).opacity(0.85)
++            Text("Моя\nволна").font(.system(size: 43, weight: .heavy)).tracking(-1.4).lineSpacing(-5)
++            Spacer(minLength: 0)
++            HStack {
++                Text("Яндекс Музыка в Ghostgram").font(.subheadline.weight(.medium))
++                Spacer()
++                Image(systemName: "chevron.right").font(.headline)
++                    .frame(width: 44, height: 44).background(.white.opacity(0.2), in: Circle())
++            }
++        }
++        .multilineTextAlignment(.leading)
++        .foregroundColor(.white)
++        .padding(20).frame(maxWidth: .infinity, minHeight: 208, alignment: .leading)
++        .background {
++            GeometryReader { geo in
++                let width = geo.size.width
++                RadialGradient(colors: [Color(red: 0.72, green: 0.9, blue: 0.63),
++                                        Color(red: 0.27, green: 0.61, blue: 0.55),
++                                        Color(red: 0.08, green: 0.21, blue: 0.25)],
++                               center: UnitPoint(x: 0.78, y: 0.2), startRadius: 2, endRadius: width * 0.65)
++                Canvas { context, _ in
++                    for n in 0..<5 {
++                        let r = width * (0.4 + CGFloat(n) * 0.06)
++                        let ring = CGRect(x: width * 0.74 - r, y: width * 0.13 - r, width: r * 2, height: r * 2)
++                        context.stroke(Path(ellipseIn: ring), with: .color(.white.opacity(0.24 - Double(n) * 0.05)), lineWidth: width * 0.061)
++                    }
++                }
++            }
++        }
++        .clipShape(RoundedRectangle(cornerRadius: 30, style: .continuous))
++        .accessibilityLabel("Моя волна. Открыть сайт Яндекс Музыки внутри Ghostgram")
++    }
++}
+diff --git a/Ghostgram/Features/Music/Sources/GGMusicModule.swift b/Ghostgram/Features/Music/Sources/GGMusicModule.swift
+new file mode 100644
+--- /dev/null
++++ b/Ghostgram/Features/Music/Sources/GGMusicModule.swift
+@@ -0,0 +1,71 @@
++import UIKit
++import SwiftUI
++import GGCore
++import GGSettingsUI
++import AccountContext
++import TelegramCore
++import TelegramAudio
++import SwiftSignalKit
++
++public enum GGMusicModule {
++    @MainActor private static var active: GGMusicPlayer?
++    @MainActor private static var accounts: Disposable?
++    @MainActor private static weak var yandexWindow: GGMusicYandexBrowser?
++
++    public static func register() {
++        let group = GGMenuSectionID("media.music")
++        GGMenuRegistry.register(section: GGMenuSectionDescriptor(
++            id: group, screen: .category(.media), order: 350, header: { "Музыка" }
++        ))
++        GGMenuRegistry.register(GGMenuRow(
++            id: "music.open", section: group, order: 100,
++            title: { "Музыка" }, subtitle: { "Плеер, альбомы и Яндекс Музыка" },
++            icon: .system("music.note.list"),
++            kind: .action({ context in
++                DispatchQueue.main.async { show(context) }
++            }),
++            searchKeywords: { ["волна", "плеер", "music", "Яндекс", "Spotify", "Apple Music"] }
++        ))
++        GGAccountHooks.accountWillBeRemoved.register({ id in
++            let key = id.gg.rawValue
++            DispatchQueue.main.async {
++                if active?.account == key { releasePlayer() }
++                GGMusicShelf(account: key).erase()
++            }
++        })
++    }
++
++    @MainActor
++    private static func show(_ menu: GGMenuContext) {
++        let key = menu.accountID.rawValue
++        let shared = menu.context.sharedContext
++        if active?.account != key {
++            releasePlayer()
++            active = GGMusicPlayer(account: key, session: shared.mediaManager.audioSession)
++            accounts = (shared.activeAccountContexts |> deliverOnMainQueue).start(next: { state in
++                let nextKey = state.primary?.account.id.gg.rawValue
++                DispatchQueue.main.async {
++                    if nextKey != key && active?.account == key {
++                        releasePlayer()
++                    }
++                }
++            })
++        }
++        guard let player = active else { return }
++        let browser = GGMusicYandexBrowser(player: player)
++        let host = UIHostingController(rootView: GGMusicView(player: player, yandex: browser))
++        browser.host = host
++        yandexWindow = browser
++        host.modalPresentationStyle = .fullScreen
++        menu.presentNative(host)
++    }
++
++    @MainActor private static func releasePlayer() {
++        accounts?.dispose()
++        accounts = nil
++        yandexWindow?.invalidate()
++        yandexWindow = nil
++        active?.invalidate()
++        active = nil
++    }
++}
+diff --git a/Ghostgram/Features/Music/Sources/GGMusicPickers.swift b/Ghostgram/Features/Music/Sources/GGMusicPickers.swift
+new file mode 100644
+--- /dev/null
++++ b/Ghostgram/Features/Music/Sources/GGMusicPickers.swift
+@@ -0,0 +1,62 @@
++import SwiftUI
++import UIKit
++import MediaPlayer
++import UniformTypeIdentifiers
++
++/// Both pickers are presented explicitly. No startup scan, cloud search or automatic playback.
++struct GGMusicFiles: UIViewControllerRepresentable {
++    let done: ([GGMusicTrack]?) -> Void
++
++    func makeCoordinator() -> Coordinator { Coordinator(done: done) }
++    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
++        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.audio], asCopy: true)
++        picker.allowsMultipleSelection = true
++        picker.delegate = context.coordinator
++        return picker
++    }
++    func updateUIViewController(_ controller: UIDocumentPickerViewController, context: Context) {}
++
++    final class Coordinator: NSObject, UIDocumentPickerDelegate {
++        let done: ([GGMusicTrack]?) -> Void
++        init(done: @escaping ([GGMusicTrack]?) -> Void) { self.done = done }
++        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) { done(nil) }
++        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
++            done(urls.map {
++                GGMusicTrack(title: $0.deletingPathExtension().lastPathComponent,
++                             subtitle: "Файлы на iPhone", artwork: nil, url: $0, fromLibrary: false)
++            })
++        }
++    }
++}
++
++struct GGMusicLibrary: UIViewControllerRepresentable {
++    let done: ([GGMusicTrack]?) -> Void
++    func makeCoordinator() -> Coordinator { Coordinator(done: done) }
++    func makeUIViewController(context: Context) -> MPMediaPickerController {
++        let picker = MPMediaPickerController(mediaTypes: .music)
++        picker.prompt = "Выбери локальные треки или альбом"
++        picker.allowsPickingMultipleItems = true
++        picker.showsCloudItems = false
++        picker.showsItemsWithProtectedAssets = false
++        picker.delegate = context.coordinator
++        return picker
++    }
++    func updateUIViewController(_ controller: MPMediaPickerController, context: Context) {}
++
++    final class Coordinator: NSObject, MPMediaPickerControllerDelegate {
++        let done: ([GGMusicTrack]?) -> Void
++        init(done: @escaping ([GGMusicTrack]?) -> Void) { self.done = done }
++        func mediaPickerDidCancel(_ mediaPicker: MPMediaPickerController) { done(nil) }
++        func mediaPicker(_ mediaPicker: MPMediaPickerController, didPickMediaItems mediaItemCollection: MPMediaItemCollection) {
++            let tracks: [GGMusicTrack] = mediaItemCollection.items.compactMap { item in
++                guard !item.isCloudItem, !item.hasProtectedAsset, let url = item.assetURL else { return nil }
++                let description = [item.artist, item.albumTitle].compactMap { $0 }.joined(separator: " · ")
++                return GGMusicTrack(title: item.title ?? "Без названия",
++                                    subtitle: description.isEmpty ? "Музыка на iPhone" : description,
++                                    artwork: item.artwork?.image(at: CGSize(width: 240, height: 240)),
++                                    url: url, fromLibrary: true)
++            }
++            done(tracks)
++        }
++    }
++}
+diff --git a/Ghostgram/Features/Music/Sources/GGMusicPlayer.swift b/Ghostgram/Features/Music/Sources/GGMusicPlayer.swift
+new file mode 100644
+--- /dev/null
++++ b/Ghostgram/Features/Music/Sources/GGMusicPlayer.swift
+@@ -0,0 +1,237 @@
++import Foundation
++import UIKit
++import Combine
++import AVFoundation
++import TelegramAudio
++import SwiftSignalKit
++
++struct GGMusicTrack: Identifiable {
++    let id = UUID()
++    let title: String
++    let subtitle: String
++    let artwork: UIImage?
++    let url: URL
++    let fromLibrary: Bool
++}
++
++/// One queue for the active Telegram account. All mutations run on the main queue.
++/// Never change the global AVAudioSession category independently of Telegram.
++@MainActor
++final class GGMusicPlayer: ObservableObject {
++    let account: Int64
++    @Published var shelf: GGMusicShelf
++    @Published private(set) var tracks: [GGMusicTrack] = []
++    @Published private(set) var index = 0
++    @Published private(set) var elapsed = 0.0
++    @Published private(set) var duration = 0.0
++    @Published private(set) var requested = false
++    @Published private(set) var playing = false
++    @Published private(set) var invalidated = false
++    @Published var problem: String?
++    @Published var favorites = Set<UUID>()
++    @Published var volume: Float = 1 { didSet { engine.volume = volume } }
++    var current: GGMusicTrack? { tracks.indices.contains(index) ? tracks[index] : nil }
++
++    private let session: ManagedAudioSession
++    private let engine = AVPlayer()
++    private var lease: Disposable?
++    private var generation: UInt = 0
++    private var clock: Any?
++    private var endObserver: NSObjectProtocol?
++    private var failObserver: NSObjectProtocol?
++    private var status: NSKeyValueObservation?
++    private var timeControl: NSKeyValueObservation?
++    private var finished = false
++    private var sleepTimer: Foundation.Timer?
++    @Published private(set) var sleepUntil: Date?
++
++    init(account: Int64, session: ManagedAudioSession) {
++        self.account = account
++        self.session = session
++        shelf = GGMusicShelf(account: account)
++        clock = engine.addPeriodicTimeObserver(
++            forInterval: CMTime(seconds: 0.5, preferredTimescale: 600), queue: .main
++        ) { [weak self] _ in
++            DispatchQueue.main.async { [weak self] in
++                guard let self, let item = self.engine.currentItem else { return }
++                let length = item.duration.seconds
++                if length.isFinite && length > 0 && self.duration != length { self.duration = length }
++                let position = item.currentTime().seconds
++                if position.isFinite { self.elapsed = max(0, position) }
++            }
++        }
++        timeControl = engine.observe(\.timeControlStatus, options: [.new]) { [weak self] _, _ in
++            DispatchQueue.main.async { [weak self] in
++                guard let self else { return }
++                self.playing = self.engine.timeControlStatus == .playing
++            }
++        }
++    }
++
++    deinit {
++        sleepTimer?.invalidate()
++        engine.pause()
++        if let clock { engine.removeTimeObserver(clock) }
++        if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
++        if let failObserver { NotificationCenter.default.removeObserver(failObserver) }
++        lease?.dispose()
++    }
++
++    func add(_ selection: [GGMusicTrack]) {
++        guard !invalidated else { return }
++        var known = Set(tracks.map(\.url))
++        let valid = selection.filter { GGMusicSource.accepts($0.url, fromLibrary: $0.fromLibrary) }
++        let additions = valid.filter { known.insert($0.url).inserted }
++        if additions.isEmpty {
++            problem = valid.isEmpty ? "Выбери локальную музыку без защиты или аудиофайл из «Файлов»." : "Эти треки уже в очереди."
++            return
++        }
++        tracks.append(contentsOf: additions)
++        if valid.count != selection.count { problem = "Часть треков недоступна для локального плеера." }
++    }
++
++    func select(_ position: Int) {
++        guard !invalidated, tracks.indices.contains(position) else { return }
++        pause()
++        unload()
++        index = position
++        start()
++    }
++
++    func toggle() {
++        if requested { pause() } else { start() }
++    }
++
++    func pause() {
++        generation &+= 1
++        engine.pause()
++        requested = false
++        playing = false
++        let previous = lease
++        lease = nil
++        previous?.dispose()
++    }
++
++    func seek(_ seconds: Double) {
++        guard seconds.isFinite, duration > 0 else { return }
++        finished = false
++        elapsed = min(max(seconds, 0), duration)
++        engine.seek(to: CMTime(seconds: elapsed, preferredTimescale: 600))
++    }
++
++    func shuffle() {
++        guard let first = current, tracks.count > 1 else { return }
++        tracks = [first] + tracks.filter { $0.id != first.id }.shuffled()
++        index = 0
++    }
++
++    func timer(minutes: Int?) {
++        sleepTimer?.invalidate()
++        sleepTimer = nil
++        sleepUntil = nil
++        guard let minutes, minutes > 0 else { return }
++        let interval = Double(minutes * 60)
++        sleepUntil = Date().addingTimeInterval(interval)
++        sleepTimer = Foundation.Timer.scheduledTimer(withTimeInterval: interval, repeats: false) { [weak self] _ in
++            DispatchQueue.main.async { [weak self] in
++                guard let self, let deadline = self.sleepUntil, deadline <= Date() else { return }
++                self.pause()
++                self.sleepUntil = nil
++            }
++        }
++    }
++
++    func clear() {
++        timer(minutes: nil)
++        pause()
++        unload()
++        index = 0
++        tracks.removeAll()
++        favorites.removeAll()
++    }
++
++    func invalidate() {
++        invalidated = true
++        clear()
++    }
++
++    private func start() {
++        guard !invalidated, !requested, let track = current,
++              GGMusicSource.accepts(track.url, fromLibrary: track.fromLibrary) else { return }
++        if engine.currentItem == nil || engine.currentItem?.status == .failed {
++            unload()
++            install(track)
++        } else if finished {
++            engine.seek(to: .zero)
++            finished = false
++        }
++        requested = true
++        generation &+= 1
++        let token = generation
++        lease = session.push(audioSessionType: .play(mixWithOthers: false), activate: { [weak self] _ in
++            DispatchQueue.main.async { [weak self] in
++                guard let self, self.generation == token, self.requested else { return }
++                self.engine.play()
++            }
++        }, deactivate: { [weak self] _ in
++            DispatchQueue.main.async { [weak self] in
++                guard let self, self.generation == token else { return }
++                self.pause()
++            }
++            return .complete()
++        })
++    }
++
++    private func install(_ track: GGMusicTrack) {
++        let item = AVPlayerItem(url: track.url)
++        let center = NotificationCenter.default
++        endObserver = center.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification, object: item, queue: .main) { [weak self, weak item] _ in
++            DispatchQueue.main.async { [weak self, weak item] in
++                guard let self, let item, self.engine.currentItem === item else { return }
++                if self.requested && self.tracks.indices.contains(self.index + 1) {
++                    self.select(self.index + 1)
++                } else {
++                    self.finished = true
++                    self.pause()
++                }
++            }
++        }
++        failObserver = center.addObserver(forName: AVPlayerItem.failedToPlayToEndTimeNotification, object: item, queue: .main) { [weak self, weak item] _ in
++            DispatchQueue.main.async { [weak self, weak item] in self?.fail(item) }
++        }
++        status = item.observe(\.status, options: [.new]) { [weak self] item, _ in
++            DispatchQueue.main.async { [weak self] in
++                guard let self, self.engine.currentItem === item else { return }
++                if item.status == .failed {
++                    self.fail(item)
++                } else if item.status == .readyToPlay && item.duration.seconds.isFinite {
++                    self.duration = max(0, item.duration.seconds)
++                }
++            }
++        }
++        engine.replaceCurrentItem(with: item)
++    }
++
++    private func fail(_ item: AVPlayerItem?) {
++        guard let item, engine.currentItem === item else { return }
++        pause()
++        unload()
++        problem = "Не получилось открыть трек. Проверь формат и доступ к файлу на iPhone."
++    }
++
++    private func unload() {
++        removeItemObservers()
++        engine.replaceCurrentItem(with: nil)
++        duration = 0
++        elapsed = 0
++        finished = false
++    }
++
++    private func removeItemObservers() {
++        status = nil
++        if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
++        if let failObserver { NotificationCenter.default.removeObserver(failObserver) }
++        endObserver = nil
++        failObserver = nil
++    }
++}
+diff --git a/Ghostgram/Features/Music/Sources/GGMusicView.swift b/Ghostgram/Features/Music/Sources/GGMusicView.swift
+new file mode 100644
+--- /dev/null
++++ b/Ghostgram/Features/Music/Sources/GGMusicView.swift
+@@ -0,0 +1,536 @@
++import SwiftUI
++import MediaPlayer
++
++struct GGMusicView: View {
++    private enum Tab: String, CaseIterable {
++        case home = "Для тебя", library = "Медиатека", services = "Сервисы"
++        var icon: String {
++            switch self {
++            case .home: return "waveform"
++            case .library: return "rectangle.stack"
++            case .services: return "link"
++            }
++        }
++    }
++    private enum Panel: String, Identifiable {
++        case files, library, bookmark, queue
++        var id: String { rawValue }
++    }
++    @ObservedObject var player: GGMusicPlayer
++    let yandex: GGMusicYandexBrowser
++    @Environment(\.dismiss) private var dismiss
++    @Environment(\.openURL) private var openURL
++    @Environment(\.colorScheme) private var scheme
++    @Environment(\.accessibilityReduceMotion) private var reduceMotion
++    @State private var tab = Tab.home
++    @State private var expanded = false
++    @State private var panel: Panel?
++    @State private var confirmClear = false
++    @State private var favoriteFilter = false
++    @State private var dragged: Double?
++    @State private var bookmarkName = ""
++    @State private var bookmarkURL = ""
++    @State private var bookmarkError = ""
++    @State private var askingPermission = false
++
++    var body: some View {
++        ZStack {
++            background.ignoresSafeArea()
++            if player.invalidated {
++                Color(uiColor: .systemBackground).ignoresSafeArea()
++            } else if expanded, let track = player.current {
++                nowPlaying(track).transition(.move(edge: .bottom).combined(with: .opacity))
++            } else {
++                ScrollView {
++                    VStack(alignment: .leading, spacing: 20) {
++                        header
++                        switch tab {
++                        case .home: home
++                        case .library: library
++                        case .services: services
++                        }
++                    }
++                    .frame(maxWidth: 620, alignment: .leading)
++                    .padding(.horizontal, 22).padding(.vertical, 14)
++                    .frame(maxWidth: .infinity)
++                }
++                .safeAreaInset(edge: .bottom) { dock }
++                .id(tab)
++            }
++        }
++        .buttonStyle(.plain).tint(GGMusicStyle.accent)
++        .animation(reduceMotion ? nil : .spring(response: 0.37, dampingFraction: 0.9), value: expanded)
++        .onChange(of: player.current?.id) { _ in dragged = nil }
++        .sheet(item: $panel) { destination in
++            switch destination {
++            case .files: GGMusicFiles(done: selected)
++            case .library: GGMusicLibrary(done: selected)
++            case .bookmark: bookmarkForm
++            case .queue: queueSheet
++            }
++        }
++        .alert("Музыка", isPresented: Binding(get: { player.problem != nil && panel == nil },
++                                           set: { if !$0 { player.problem = nil } })) {
++            Button("Понятно") { player.problem = nil }
++        } message: { Text(player.problem ?? "") }
++        .confirmationDialog("Остановить музыку и очистить очередь?", isPresented: $confirmClear, titleVisibility: .visible) {
++            Button("Очистить очередь", role: .destructive) {
++                player.clear()
++                expanded = false
++                favoriteFilter = false
++            }
++            Button("Отмена", role: .cancel) {}
++        }
++    }
++
++    private var background: some View {
++        RadialGradient(colors: scheme == .dark
++            ? [Color(red: 0.15, green: 0.22, blue: 0.18), Color(red: 0.043, green: 0.06, blue: 0.057)]
++            : [Color(red: 0.82, green: 0.92, blue: 0.86), Color(red: 0.96, green: 0.97, blue: 0.95)],
++            center: UnitPoint(x: 0.87, y: 0.03), startRadius: 0, endRadius: 345)
++    }
++
++    private func circle(_ symbol: String, _ title: String, action: @escaping () -> Void) -> some View {
++        Button(action: action) {
++            Image(systemName: symbol).font(.system(size: 18, weight: .medium))
++                .frame(width: 44, height: 44).musicGlass(22)
++        }.accessibilityLabel(title)
++    }
++
++    private var header: some View {
++        HStack(spacing: 12) {
++            VStack(alignment: .leading, spacing: 3) {
++                Text("GHOSTGRAM").font(.caption2.bold()).tracking(2.1).foregroundColor(.secondary)
++                Text(tab == .home ? "Музыка" : tab.rawValue).font(.largeTitle.bold()).tracking(-1.1)
++                    .lineLimit(1).minimumScaleFactor(0.65)
++            }
++            Spacer()
++            if tab != .services {
++                circle("link", "Подключения") { tab = .services }
++            }
++            circle("xmark", "Вернуться к переписке") { dismiss() }
++        }
++    }
++
++    private var dock: some View {
++        VStack(spacing: 10) {
++            if let track = player.current, tab != .services {
++                HStack(spacing: 12) {
++                    Button { expanded = true } label: {
++                        HStack(spacing: 10) {
++                            GGMusicCover(image: track.artwork, light: !player.index.isMultiple(of: 2))
++                                .frame(width: 46, height: 46)
++                            trackInfo(track)
++                            Spacer(minLength: 0)
++                        }.contentShape(Rectangle())
++                    }
++                    playButton(big: false)
++                }
++                .padding(9)
++                .overlay(alignment: .bottom) {
++                    ProgressView(value: fraction).progressViewStyle(.linear)
++                        .padding(.horizontal, 16).accessibilityHidden(true)
++                }
++                .musicGlass(25)
++            }
++            HStack(spacing: 0) {
++                ForEach(Tab.allCases, id: \.self) { dest in
++                    Button { tab = dest } label: {
++                        VStack(spacing: 5) {
++                            Image(systemName: dest.icon).font(.system(size: 18))
++                            Text(dest.rawValue).font(.caption2).lineLimit(1).minimumScaleFactor(0.75)
++                        }
++                        .foregroundColor(tab == dest ? GGMusicStyle.accent : .secondary)
++                        .frame(maxWidth: .infinity, minHeight: 50)
++                        .background(Color.primary.opacity(tab == dest ? 0.09 : 0), in: Capsule())
++                    }
++                    .accessibilityAddTraits(tab == dest ? .isSelected : [])
++                }
++            }
++            .padding(6).musicGlass(34).padding(.horizontal, 14)
++        }.frame(maxWidth: 600).padding(.horizontal, 14).padding(.bottom, 6)
++    }
++
++    @ViewBuilder private var home: some View {
++        Button(action: openYandex) { GGMusicWave() }
++        HStack {
++            Text("Твоя коллекция").font(.title3.bold())
++            Spacer()
++            Button { tab = .library } label: {
++                Label("Всё", systemImage: "chevron.right").font(.subheadline).foregroundColor(.secondary)
++            }
++        }
++        if player.tracks.isEmpty && player.shelf.items.isEmpty {
++            HStack(alignment: .top, spacing: 14) {
++                tile("На iPhone", "Выбрать музыку", light: false, action: requestLibrary)
++                tile("Альбом", "Добавить ссылку", light: true, action: addBookmark)
++            }
++            sourceButton("folder", "Выбрать из «Файлов»", "Добавить аудио в очередь") { panel = .files }
++        } else {
++            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], alignment: .leading, spacing: 16) {
++                ForEach(Array(player.tracks.prefix(4))) { track in
++                    tile(track.title, track.subtitle, light: player.tracks.first?.id != track.id, art: track.artwork) {
++                        play(track)
++                    }
++                }
++                ForEach(Array(player.shelf.items.prefix(4))) { link in
++                    tile(link.name, link.isInApp ? link.service : link.service + " ↗", light: true) { launch(link) }
++                }
++            }
++        }
++    }
++
++    private func tile(_ title: String, _ note: String, light: Bool, art: UIImage? = nil, action: @escaping () -> Void) -> some View {
++        Button(action: action) {
++            VStack(alignment: .leading, spacing: 5) {
++                GGMusicCover(image: art, light: light).padding(.bottom, 3)
++                Text(title).font(.subheadline.bold()).lineLimit(1)
++                Text(note).font(.caption).foregroundColor(.secondary).lineLimit(1).minimumScaleFactor(0.8)
++            }.frame(maxWidth: .infinity, alignment: .leading)
++        }
++    }
++
++    @ViewBuilder private var library: some View {
++        HStack {
++            Text("Альбомы").font(.title3.bold())
++            Spacer()
++            circle("plus", "Добавить альбом") { addBookmark() }
++        }
++        if player.shelf.items.isEmpty {
++            Text("Добавь ссылку на альбом из Яндекс Музыки, Apple Music или Spotify.")
++                .font(.subheadline).foregroundColor(.secondary)
++        }
++        ForEach(player.shelf.items) { entry in
++            HStack(spacing: 10) {
++                sourceButton(entry.isInApp ? "waveform" : "arrow.up.right", entry.name, entry.service) { launch(entry) }
++                Menu {
++                    Button("Убрать из коллекции", role: .destructive) { player.shelf.remove(entry) }
++                } label: {
++                    Image(systemName: "ellipsis").frame(width: 44, height: 44)
++                }.accessibilityLabel("Действия с альбомом")
++            }
++        }
++        Divider()
++        HStack {
++            Text("Очередь").font(.title3.bold())
++            Spacer()
++            if !player.tracks.isEmpty {
++                circle(favoriteFilter ? "heart.fill" : "heart", "Избранное в очереди") { favoriteFilter.toggle() }
++                circle("trash", "Очистить очередь") { confirmClear = true }
++            }
++            Menu {
++                Button("Музыка на iPhone", action: requestLibrary)
++                Button("Файлы") { panel = .files }
++            } label: {
++                Image(systemName: "plus").frame(width: 44, height: 44).musicGlass(22)
++            }.accessibilityLabel("Добавить музыку")
++        }
++        if player.tracks.isEmpty {
++            sourceButton("music.note", "Музыка на iPhone", "Треки и альбомы без защиты", action: requestLibrary)
++            sourceButton("folder", "Файлы", "Выбери один или несколько треков") { panel = .files }
++        } else {
++            if favoriteFilter && player.favorites.isEmpty {
++                Text("Отметь трек сердцем в плеере.").foregroundColor(.secondary)
++            }
++            queueRows(filtered: favoriteFilter)
++            Text("Очередь и отметки хранятся до смены аккаунта или перезапуска приложения.")
++                .font(.footnote).foregroundColor(.secondary)
++        }
++    }
++
++    @ViewBuilder private var services: some View {
++        Text("Твоя музыка.\nВ одном месте.").font(.title.bold()).tracking(-0.9)
++        VStack(alignment: .leading, spacing: 20) {
++            HStack(spacing: 12) {
++                Text("Я").font(.title.bold()).foregroundColor(GGMusicStyle.ink)
++                    .frame(width: 52, height: 52).background(GGMusicStyle.gold, in: RoundedRectangle(cornerRadius: 16))
++                VStack(alignment: .leading, spacing: 4) {
++                    Text("Яндекс Музыка").font(.headline)
++                    Text("Сайт внутри Ghostgram").font(.caption).foregroundColor(.secondary)
++                }
++            }
++            Text("На сайте нажми «Войти», выбери свой Яндекс ID и включи «Мою волну». Оставь окно открытым во время прослушивания.")
++                .font(.subheadline).foregroundColor(.secondary)
++            Button(action: openYandex) {
++                Label("Открыть в Ghostgram", systemImage: "waveform")
++                    .font(.subheadline.bold()).foregroundColor(GGMusicStyle.ink)
++                    .frame(maxWidth: .infinity, minHeight: 50)
++                    .background(GGMusicStyle.gold, in: RoundedRectangle(cornerRadius: 17))
++            }
++            Text("Вход на сайте может сохраниться при смене аккаунта Telegram. Чтобы выйти, открой профиль на сайте Яндекса.")
++                .font(.footnote).foregroundColor(.secondary)
++        }.padding(20).musicGlass(30)
++        sourceButton("link", "Сохранить альбом", "Яндекс Музыка, Apple Music, Spotify", action: addBookmark)
++        sourceButton("music.note.list", "Музыка на iPhone", "Выбрать из локальной медиатеки", action: requestLibrary)
++        sourceButton("folder", "Файлы на iPhone", "MP3, M4A, WAV, FLAC и другие") { panel = .files }
++        Divider()
++        Text("Альбомы Яндекса открываются здесь же. Ссылки Apple Music и Spotify открываются через iOS. Плеер Ghostgram управляет музыкой с iPhone.")
++            .font(.footnote).foregroundColor(.secondary)
++    }
++
++    private func sourceButton(_ icon: String, _ title: String, _ note: String, action: @escaping () -> Void) -> some View {
++        Button(action: action) {
++            HStack(spacing: 12) {
++                Image(systemName: icon).foregroundColor(GGMusicStyle.accent)
++                    .frame(width: 44, height: 44).background(GGMusicStyle.accent.opacity(0.1), in: RoundedRectangle(cornerRadius: 15))
++                VStack(alignment: .leading, spacing: 4) {
++                    Text(title).font(.subheadline.bold()).lineLimit(2)
++                    Text(note).font(.caption).foregroundColor(.secondary)
++                }.multilineTextAlignment(.leading)
++                Spacer(minLength: 0)
++                Image(systemName: "chevron.right").font(.caption).foregroundColor(.secondary)
++            }.contentShape(Rectangle())
++        }
++    }
++
++    private func openYandex() {
++        yandex.present(.home)
++    }
++
++    private func launch(_ bookmark: GGMusicBookmark) {
++        guard !player.invalidated else { return }
++        switch bookmark.destination {
++        case let .insideGhostgram(page):
++            yandex.present(page)
++        case let .system(url):
++            openURL(url) { accepted in
++                if accepted { player.pause() }
++                else { player.problem = "Не удалось открыть музыкальный сервис." }
++            }
++        }
++    }
++
++    private func requestLibrary() {
++        guard !askingPermission, !player.invalidated else { return }
++        guard Bundle.main.object(forInfoDictionaryKey: "NSAppleMusicUsageDescription") != nil else {
++            player.problem = "В этой сборке нет разрешения медиатеки. Можно выбрать аудио из «Файлов»."
++            return
++        }
++        askingPermission = true
++        MPMediaLibrary.requestAuthorization { result in
++            DispatchQueue.main.async {
++                askingPermission = false
++                guard !player.invalidated else { return }
++                if result == .authorized { panel = .library }
++                else { player.problem = "Доступ к музыке закрыт. Разреши его в настройках iPhone или выбери аудио из «Файлов»." }
++            }
++        }
++    }
++
++    private func selected(_ tracks: [GGMusicTrack]?) {
++        panel = nil
++        guard let tracks, !player.invalidated else { return }
++        player.add(tracks)
++        favoriteFilter = false
++        tab = .library
++    }
++
++    private func addBookmark() {
++        bookmarkName = ""
++        bookmarkURL = ""
++        bookmarkError = ""
++        panel = .bookmark
++    }
++
++    private var bookmarkForm: some View {
++        ScrollView {
++            VStack(alignment: .leading, spacing: 18) {
++                HStack {
++                    Text("Добавить альбом").font(.title2.bold())
++                    Spacer()
++                    circle("xmark", "Отмена") { panel = nil }
++                }
++                Text("Скопируй ссылку через «Поделиться» на странице альбома в Яндекс Музыке, Apple Music или Spotify.")
++                    .font(.subheadline).foregroundColor(.secondary)
++                TextField("Название", text: $bookmarkName).padding(15).musicGlass(18)
++                TextField("Ссылка на альбом", text: $bookmarkURL).textInputAutocapitalization(.never)
++                    .disableAutocorrection(true).keyboardType(.URL).padding(15).musicGlass(18)
++                if !bookmarkError.isEmpty { Text(bookmarkError).font(.footnote).foregroundColor(.red) }
++                Button {
++                    guard !player.invalidated else { panel = nil; return }
++                    guard let link = GGMusicBookmark(bookmarkURL, title: bookmarkName) else {
++                        bookmarkError = "Нужна прямая ссылка https на альбом. Проверь адрес."
++                        return
++                    }
++                    guard player.shelf.save(link) else { bookmarkError = "В коллекции уже 100 альбомов."; return }
++                    panel = nil
++                    tab = .library
++                } label: {
++                    Text("Сохранить").font(.headline).frame(maxWidth: .infinity, minHeight: 50)
++                        .foregroundColor(GGMusicStyle.ink).background(GGMusicStyle.lime, in: Capsule())
++                }
++            }.padding(24)
++        }.background(background.ignoresSafeArea())
++    }
++}
++
++private extension GGMusicView {
++    var fraction: Double {
++        player.duration > 0 ? min(max(player.elapsed / player.duration, 0), 1) : 0
++    }
++
++    func play(_ track: GGMusicTrack) {
++        guard let position = player.tracks.firstIndex(where: { $0.id == track.id }) else { return }
++        if player.current?.id == track.id {
++            if !player.requested { player.toggle() }
++        } else {
++            player.select(position)
++        }
++        panel = nil
++        expanded = true
++    }
++
++    func trackInfo(_ track: GGMusicTrack) -> some View {
++        VStack(alignment: .leading, spacing: 3) {
++            Text(track.title).font(.subheadline.bold()).lineLimit(1)
++            Text(track.subtitle).font(.caption).foregroundColor(.secondary).lineLimit(1)
++        }.frame(maxWidth: .infinity, alignment: .leading)
++    }
++
++    func playButton(big: Bool) -> some View {
++        Button { player.toggle() } label: {
++            ZStack {
++                if big { Circle().fill(GGMusicStyle.lime) }
++                if player.requested && !player.playing {
++                    ProgressView().tint(big ? GGMusicStyle.ink : GGMusicStyle.accent)
++                } else {
++                    Image(systemName: player.requested ? "pause.fill" : "play.fill")
++                        .font(.system(size: big ? 25 : 18, weight: .bold))
++                        .foregroundColor(big ? GGMusicStyle.ink : .primary)
++                }
++            }.frame(width: big ? 68 : 44, height: big ? 68 : 44).contentShape(Circle())
++        }.accessibilityLabel(player.requested ? "Пауза" : "Воспроизвести")
++    }
++
++    func nowPlaying(_ track: GGMusicTrack) -> some View {
++        ScrollView {
++            VStack(spacing: 21) {
++                HStack {
++                    circle("chevron.down", "Свернуть плеер") { expanded = false }
++                    Spacer()
++                    VStack(spacing: 3) {
++                        Text("СЕЙЧАС В ПЛЕЕРЕ").font(.caption2).tracking(1.4).foregroundColor(.secondary)
++                        Text("На iPhone").font(.subheadline.bold())
++                    }
++                    Spacer()
++                    Menu {
++                        Button("Очередь") { panel = .queue }
++                        Button("Очистить очередь", role: .destructive) { confirmClear = true }
++                    } label: {
++                        Image(systemName: "ellipsis").frame(width: 44, height: 44).musicGlass(22)
++                    }.accessibilityLabel("Действия")
++                }
++                GGMusicCover(image: track.artwork, light: !player.index.isMultiple(of: 2), large: true)
++                    .frame(maxWidth: 360).padding(.horizontal, 5)
++                HStack {
++                    VStack(alignment: .leading, spacing: 5) {
++                        Text(track.title).font(.title2.bold()).lineLimit(2)
++                        Text(track.subtitle).font(.subheadline).foregroundColor(.secondary).lineLimit(1)
++                    }
++                    Spacer()
++                    let favorite = player.favorites.contains(track.id)
++                    circle(favorite ? "heart.fill" : "heart", favorite ? "Убрать из избранного" : "В избранное") {
++                        if favorite { player.favorites.remove(track.id) }
++                        else { player.favorites.insert(track.id) }
++                    }
++                }
++                VStack(spacing: 2) {
++                    Slider(value: Binding(get: { dragged ?? fraction }, set: { dragged = $0 }),
++                           in: 0...1, onEditingChanged: { editing in
++                        if !editing, let position = dragged {
++                            player.seek(position * player.duration)
++                            dragged = nil
++                        }
++                    }).disabled(player.duration <= 0).accessibilityLabel("Позиция")
++                    HStack {
++                        Text(GGMusicSource.time((dragged ?? fraction) * player.duration))
++                        Spacer()
++                        Text(GGMusicSource.time(player.duration))
++                    }.font(.caption.monospacedDigit()).foregroundColor(.secondary)
++                }
++                transport
++                HStack(spacing: 14) {
++                    Image(systemName: "speaker.wave.2").foregroundColor(.secondary)
++                    Slider(value: $player.volume, in: 0...1).tint(.secondary).accessibilityLabel("Громкость плеера")
++                }
++                HStack {
++                    Button { tab = .services; expanded = false } label: {
++                        Label("Сервисы", systemImage: "link").font(.subheadline)
++                            .padding(.horizontal, 17).frame(minHeight: 44).musicGlass(22)
++                    }
++                    Spacer()
++                    Menu {
++                        ForEach([15, 30, 45, 60], id: \.self) { minutes in
++                            Button("Через \(minutes) мин") { player.timer(minutes: minutes) }
++                        }
++                        if player.sleepUntil != nil {
++                            Button("Отменить таймер", role: .destructive) { player.timer(minutes: nil) }
++                        }
++                    } label: {
++                        HStack {
++                            if let deadline = player.sleepUntil { Text(deadline, style: .time).font(.caption) }
++                            Image(systemName: player.sleepUntil == nil ? "moon" : "moon.fill")
++                        }.padding(.horizontal, 13).frame(minWidth: 44, minHeight: 44).musicGlass(22)
++                    }.accessibilityLabel("Таймер сна")
++                }
++            }
++            .padding(.horizontal, 22).padding(.vertical, 15)
++            .frame(maxWidth: 470).frame(maxWidth: .infinity)
++        }
++    }
++
++    var transport: some View {
++        HStack(spacing: 0) {
++            Button { player.shuffle() } label: {
++                Image(systemName: "shuffle").frame(width: 44, height: 44)
++            }.disabled(player.tracks.count < 2).accessibilityLabel("Перемешать очередь")
++            Spacer(minLength: 0)
++            Button {
++                if player.elapsed > 3 || player.index == 0 { player.seek(0) }
++                else { player.select(player.index - 1) }
++            } label: {
++                Image(systemName: "backward.end.fill").font(.title2).frame(width: 44, height: 44)
++            }.accessibilityLabel("Предыдущий трек")
++            Spacer(minLength: 0)
++            playButton(big: true)
++            Spacer(minLength: 0)
++            Button { player.select(player.index + 1) } label: {
++                Image(systemName: "forward.end.fill").font(.title2).frame(width: 44, height: 44)
++            }.disabled(player.index + 1 >= player.tracks.count).accessibilityLabel("Следующий трек")
++            Spacer(minLength: 0)
++            Button { panel = .queue } label: {
++                Image(systemName: "text.line.first.and.arrowtriangle.forward").frame(width: 44, height: 44)
++            }.accessibilityLabel("Открыть очередь")
++        }
++    }
++
++    var queueSheet: some View {
++        VStack(spacing: 16) {
++            HStack {
++                Text("Очередь").font(.title2.bold())
++                Spacer()
++                Button("Готово") { panel = nil }
++            }
++            ScrollView { queueRows(filtered: false) }
++        }.padding(22).background(background.ignoresSafeArea())
++    }
++
++    func queueRows(filtered: Bool) -> some View {
++        LazyVStack(spacing: 13) {
++            ForEach(player.tracks) { track in
++                if !filtered || player.favorites.contains(track.id) {
++                    Button { play(track) } label: {
++                        HStack(spacing: 12) {
++                            GGMusicCover(image: track.artwork, light: false).frame(width: 48, height: 48)
++                            trackInfo(track)
++                            if track.id == player.current?.id {
++                                Image(systemName: player.playing ? "waveform" : "music.note")
++                                    .foregroundColor(GGMusicStyle.accent)
++                            }
++                        }.contentShape(Rectangle())
++                    }.buttonStyle(.plain)
++                }
++            }
++        }
++    }
++}
+diff --git a/Ghostgram/Features/Music/Sources/GGMusicYandexBrowser.swift b/Ghostgram/Features/Music/Sources/GGMusicYandexBrowser.swift
+new file mode 100644
+--- /dev/null
++++ b/Ghostgram/Features/Music/Sources/GGMusicYandexBrowser.swift
+@@ -0,0 +1,47 @@
++import UIKit
++import SafariServices
++
++/// Yandex ID and playback belong exclusively to the visible, system-managed webpage.
++/// The app does not inspect the page, hand off to a universal link, or infer login from a load.
++@MainActor
++final class GGMusicYandexBrowser {
++    weak var host: UIViewController?
++    private weak var window: SFSafariViewController?
++    private weak var player: GGMusicPlayer?
++
++    init(player: GGMusicPlayer) {
++        self.player = player
++    }
++
++    func present(_ page: GGYandexMusicPage) {
++        guard let player, !player.invalidated else { return }
++        guard let host, host.viewIfLoaded?.window != nil, !host.isBeingDismissed else {
++            player.problem = "Открой раздел «Музыка» ещё раз и повтори попытку."
++            return
++        }
++        guard host.presentedViewController == nil else { return }
++
++        let configuration = SFSafariViewController.Configuration()
++        configuration.entersReaderIfAvailable = false
++        configuration.barCollapsingEnabled = false
++        let browser = SFSafariViewController(url: page.url, configuration: configuration)
++        browser.dismissButtonStyle = .done
++        browser.preferredControlTintColor = .systemTeal
++        window = browser
++        player.pause()
++        host.present(browser, animated: true)
++    }
++
++    /// Never show the previous account's music screen after switching Telegram accounts.
++    /// Website login is managed by iOS separately from the per-account bookmarks.
++    func invalidate() {
++        player = nil
++        if let host, let presenter = host.presentingViewController, presenter.presentedViewController === host {
++            presenter.dismiss(animated: false)
++        } else if let window, window.presentingViewController != nil {
++            window.dismiss(animated: false)
++        }
++        window = nil
++        host = nil
++    }
++}
 diff --git a/Ghostgram/Features/Security/Sources/Accounts/GGAccountHeaderButton.swift b/Ghostgram/Features/Security/Sources/Accounts/GGAccountHeaderButton.swift
 --- a/Ghostgram/Features/Security/Sources/Accounts/GGAccountHeaderButton.swift
 +++ b/Ghostgram/Features/Security/Sources/Accounts/GGAccountHeaderButton.swift
@@ -4290,11 +5553,27 @@ new file mode 100644
 +        let _ = lastRegisteredJson
 +    }
 +}
+diff --git a/Ghostgram/Features/SideloadPush/Sources/GGWebPushCompletion.swift b/Ghostgram/Features/SideloadPush/Sources/GGWebPushCompletion.swift
+new file mode 100644
+--- /dev/null
++++ b/Ghostgram/Features/SideloadPush/Sources/GGWebPushCompletion.swift
+@@ -0,0 +1,11 @@
++import SwiftSignalKit
++
++/// Unregistration emits no values. Emit the continuation only after it completes.
++func ggWebPushCompletion<Value>(_ operation: Signal<Never, NoError>, value: Value) -> Signal<Value, NoError> {
++    return Signal { subscriber in
++        operation.start(completed: {
++            subscriber.putNext(value)
++            subscriber.putCompletion()
++        })
++    }
++}
 diff --git a/Ghostgram/Features/SideloadPush/Sources/GGWebPushRegistrar.swift b/Ghostgram/Features/SideloadPush/Sources/GGWebPushRegistrar.swift
 new file mode 100644
 --- /dev/null
 +++ b/Ghostgram/Features/SideloadPush/Sources/GGWebPushRegistrar.swift
-@@ -0,0 +1,317 @@
+@@ -0,0 +1,320 @@
 +import Foundation
 +import Postbox
 +import SwiftSignalKit
@@ -4551,18 +5830,20 @@ new file mode 100644
 +            let otherIds = allUserIds.filter { $0 != context.account.peerId.id }
 +            if GGHiddenAccounts.contains(context.account.id.int64) {
 +                guard !previousJson.isEmpty else { return .single(true) }
-+                return context.engine.accountData.unregisterWebPushToken(subscriptionJson: previousJson, otherAccountUserIds: otherIds)
-+                |> map { _ -> Bool in true }
-+                |> then(.single(true))
++                return ggWebPushCompletion(
++                    context.engine.accountData.unregisterWebPushToken(subscriptionJson: previousJson, otherAccountUserIds: otherIds),
++                    value: true
++                )
 +            }
 +            let unregisterOld: Signal<Void, NoError>
 +            if !previousJson.isEmpty && previousJson != subscriptionJson {
-+                unregisterOld = context.engine.accountData.unregisterWebPushToken(
-+                    subscriptionJson: previousJson,
-+                    otherAccountUserIds: otherIds
++                unregisterOld = ggWebPushCompletion(
++                    context.engine.accountData.unregisterWebPushToken(
++                        subscriptionJson: previousJson,
++                        otherAccountUserIds: otherIds
++                    ),
++                    value: ()
 +                )
-+                |> map { _ -> Void in }
-+                |> then(.single(Void()))
 +            } else {
 +                unregisterOld = .single(Void())
 +            }
@@ -4595,12 +5876,13 @@ new file mode 100644
 +        let allUserIds = contexts.map { $0.account.peerId.id }
 +        let signals: [Signal<Void, NoError>] = contexts.map { context in
 +            let otherIds = allUserIds.filter { $0 != context.account.peerId.id }
-+            return context.engine.accountData.unregisterWebPushToken(
-+                subscriptionJson: previousJson,
-+                otherAccountUserIds: otherIds
++            return ggWebPushCompletion(
++                context.engine.accountData.unregisterWebPushToken(
++                    subscriptionJson: previousJson,
++                    otherAccountUserIds: otherIds
++                ),
++                value: ()
 +            )
-+            |> map { _ -> Void in }
-+            |> then(.single(Void()))
 +        }
 +
 +        let _ = (combineLatest(signals)
@@ -4671,20 +5953,22 @@ new file mode 100644
 diff --git a/Ghostgram/Features/Sources/GGFeatures.swift b/Ghostgram/Features/Sources/GGFeatures.swift
 --- a/Ghostgram/Features/Sources/GGFeatures.swift
 +++ b/Ghostgram/Features/Sources/GGFeatures.swift
-@@ -16,6 +16,7 @@
+@@ -16,6 +16,8 @@
  import GGExtras
  import GGRegDate
  import GGTikTok
 +import GGSideloadPush
++import GGMusic
  
  /// Aggregator of the feature modules, called from `AppDelegate` (see FOUNDATION_SPEC §2):
  /// `GGCore.bootstrap` → `GGFeatures.registerAll()` → `GGCore.runGlobalMigrations()` →
-@@ -44,5 +45,7 @@
+@@ -44,5 +46,8 @@
          GGRegDateModule.register()
          // OWN1108-C: «Скачивание из TikTok».
          GGTikTokModule.register()
 +        // GhostGram v2: Sideload Push (Local Keep-Alive + Web Push relay).
 +        GGSideloadPushModule.register()
++        GGMusicModule.register()
      }
  }
 diff --git a/Ghostgram/GGCore/Sources/Core/GGCore.swift b/Ghostgram/GGCore/Sources/Core/GGCore.swift
@@ -7570,6 +8854,15 @@ diff --git a/Telegram/BUILD b/Telegram/BUILD
  
  official_notification_filtering_fragment = """
  <key>com.apple.developer.usernotifications.filtering</key>
+@@ -1895,6 +1896,8 @@
+         <key>NSAllowsArbitraryLoads</key>
+         <true/>
+     </dict>
++    <key>NSAppleMusicUsageDescription</key>
++    <string>Ghostgram использует медиатеку, чтобы проигрывать выбранные тобой треки на iPhone.</string>
+     <key>NSCameraUsageDescription</key>
+     <string>We need this so that you can take and share photos and videos.</string>
+     <key>NSContactsUsageDescription</key>
 diff --git a/Telegram/Share/ShareRootController.swift b/Telegram/Share/ShareRootController.swift
 --- a/Telegram/Share/ShareRootController.swift
 +++ b/Telegram/Share/ShareRootController.swift
