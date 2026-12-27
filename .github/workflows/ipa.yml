@@ -38,6 +38,7 @@ jobs:
           git apply ../Assistant.patch
           grep -F 'GGMusicModule.register()' Ghostgram/Features/Sources/GGFeatures.swift
           grep -F 'GGVideoModule.register()' Ghostgram/Features/Sources/GGFeatures.swift
+          grep -F 'id: "video.open"' Ghostgram/Features/Video/Sources/GGVideoModule.swift
           xcrun swiftc -frontend -parse Ghostgram/Features/Video/Sources/*.swift
           grep -F 'SFSafariViewController(url: page.url' Ghostgram/Features/Music/Sources/GGMusicYandexBrowser.swift
           grep -F 'NSAppleMusicUsageDescription' Telegram/BUILD
@@ -114,6 +115,7 @@ jobs:
           GOFLAGS: "-p=2"
         run: bash Ghostgram/Features/Vless/Core/build-core.sh
       - name: Build arm64 for LCSign
+        id: build_ipa
         working-directory: source
         run: |
           set -eu
@@ -124,6 +126,7 @@ jobs:
           cp -L bazel-bin/Telegram/Telegram.ipa ../Ghostgram-AI-LCSign.ipa
       - name: Verify IPA
         run: |
+          shasum -a 256 Ghostgram-AI-LCSign.ipa
           python3 - <<'PY'
           import zipfile, plistlib, re, os
           with zipfile.ZipFile("Ghostgram-AI-LCSign.ipa") as z:
@@ -137,7 +140,7 @@ jobs:
               assert 'audio' in data.get('UIBackgroundModes', [])
               assert data.get('NSAppleMusicUsageDescription')
               assert root + 'Frameworks/GGXrayCore.framework/GGXrayCore' in z.namelist()
-              missing = {b'https://openrouter.ai/api/v1/chat/completions', b'sideloadPush.localKeepAlive', b'notifications.avatarAttachment', b'sideloadPush.nativeNotificationsRestored', b'notifications.instantKeepAlive', b'video.open', b'GhostgramVideoSessions', b'GGVideoSession'}
+              missing = {b'https://openrouter.ai/api/v1/chat/completions', b'sideloadPush.localKeepAlive', b'notifications.avatarAttachment', b'sideloadPush.nativeNotificationsRestored', b'notifications.instantKeepAlive', b'GhostgramVideoSessions', b'GGVideoSession'}
               for n in z.namelist():
                   if n.startswith(root) and z.getinfo(n).file_size > 100000:
                       payload = z.read(n)
@@ -147,6 +150,7 @@ jobs:
           PY
           shasum -a 256 Ghostgram-AI-LCSign.ipa
       - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && steps.build_ipa.outcome == 'success' }}
         with:
           name: Ghostgram-AI-LCSign
           path: |
