@@ -1,0 +1,32 @@
+name: Ghostgram plugin screenshots
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  screenshots:
+    if: github.event.repository.private == false
+    runs-on: xcode-27
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Compile and capture the plugin views
+        run: |
+          set -eu
+          if [ -d /Applications/Xcode_27.1.app ]; then
+            sudo xcode-select -s /Applications/Xcode_27.1.app/Contents/Developer
+          fi
+          xcodebuild -version
+          git apply --check --include='Ghostgram/Features/Messages/Sources/Plugins/*' Assistant.patch
+          git apply --include='Ghostgram/Features/Messages/Sources/Plugins/*' Assistant.patch
+          python3 preview/render_previews.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Ghostgram-Plugin-Screenshots
+          path: |
+            preview-output/*.png
+            preview-output/manifest.json
+          if-no-files-found: warn
+          retention-days: 7
