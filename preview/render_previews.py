@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import plistlib
+import re
 import shutil
 import subprocess
 import time
@@ -54,8 +55,17 @@ run("codesign","--force","--sign","-",str(app))
 types=json.loads(capture("xcrun","simctl","list","devicetypes","--json"))["devicetypes"]
 dtype=next(t["identifier"] for t in types if t["name"]=="iPhone 16")
 runtimes=json.loads(capture("xcrun","simctl","list","runtimes","--json"))["runtimes"]
-runtime=sorted(r["identifier"] for r in runtimes if r.get("isAvailable") and "iOS" in r["name"])[-1]
-udid=capture("xcrun","simctl","create","Ghostgram Preview iPhone",dtype,runtime).strip()
+available=[r for r in runtimes if r.get("isAvailable") and re.fullmatch(r"com\.apple\.CoreSimulator\.SimRuntime\.iOS-\d+-\d+(?:-\d+)?",r["identifier"])]
+assert available, "No generic iOS simulator runtime installed"
+print("Generic iOS runtimes", [r["identifier"] for r in available], flush=True)
+for entry in sorted(available,key=lambda r:tuple(map(int,re.findall(r"\d+",r.get("version","0")))),reverse=True):
+    runtime=entry["identifier"]
+    try:
+        udid=capture("xcrun","simctl","create","Ghostgram Preview iPhone",dtype,runtime).strip()
+        break
+    except subprocess.CalledProcessError:
+        print("Runtime does not support iPhone 16, checking another installed runtime",flush=True)
+else: raise RuntimeError("No installed iOS runtime supports iPhone 16")
 device={"name":"iPhone 16"}
 manifest.update(device=device["name"],runtime=runtime,udid=udid)
 booted = capture("xcrun","simctl","list","devices","booted","--json")
