@@ -1,0 +1,19 @@
+from base_plugin import BasePlugin, HookResult, HookStrategy
+
+__id__ = "typo_ru"
+__name__ = "Типографика"
+__version__ = "1.0"
+__author__ = "Ghostgram"
+
+class TypographyPlugin(BasePlugin):
+    def on_plugin_load(self):
+        self.add_on_send_message_hook()
+
+    def on_send_message_hook(self, account, params):
+        if not isinstance(params.message, str):
+            return HookResult()
+        if not params.message.startswith(".typo "):
+            return HookResult()
+        params.message = params.message[6:].strip()
+        params.message = params.message.replace("...", "…").replace(" -- ", " — ").replace("->", "→")
+        return HookResult(strategy=HookStrategy.MODIFY, params=params)

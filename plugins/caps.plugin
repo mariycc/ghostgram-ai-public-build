@@ -1,0 +1,19 @@
+from base_plugin import BasePlugin, HookResult, HookStrategy
+
+__id__ = "caps_ru"
+__name__ = "Заглавные буквы"
+__version__ = "1.0"
+__author__ = "Ghostgram"
+__description__ = "Преобразует текст после .caps в заглавные буквы."
+
+class CapsPlugin(BasePlugin):
+    def on_plugin_load(self):
+        self.add_on_send_message_hook()
+
+    def on_send_message_hook(self, account, params):
+        if not isinstance(getattr(params, "message", None), str):
+            return HookResult()
+        if not params.message.startswith(".caps "):
+            return HookResult()
+        params.message = params.message[6:].strip().upper()
+        return HookResult(strategy=HookStrategy.MODIFY, params=params)

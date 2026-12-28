@@ -1,0 +1,12 @@
+{
+  "format": 1,
+  "id": "meet_note",
+  "name": "Договориться о встрече",
+  "command": ".meet",
+  "author": "Ghostgram",
+  "version": "1.0",
+  "steps": [
+    {"kind":"tidy"},
+    {"kind":"template", "text":"Встретимся {text}? Если неудобно, предложи своё время."}
+  ]
+}

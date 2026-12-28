@@ -89,6 +89,9 @@ jobs:
       - name: Check video player against iOS SDK
         working-directory: source
         run: python3 ../preflight_video.py
+      - name: Check plugins against iOS SDK and run native tests
+        working-directory: source
+        run: python3 ../preflight_plugins.py
       - name: Configure permitted App Group
         working-directory: source
         run: python3 ../fix_profile_group.py
@@ -156,6 +159,8 @@ jobs:
           path: |
             Ghostgram-AI-LCSign.ipa
             INSTALL-RU.txt
+            plugins/*.plugin
+            plugins/*.ggplugin
           if-no-files-found: error
           retention-days: 7
           compression-level: 0

@@ -1824,6 +1824,17 @@ diff --git a/Ghostgram/Features/Interface/Sources/Settings/InterfaceSettings.swi
  
          let _ = InterfaceSettings.hiddenSettingsItems
          let _ = InterfaceSettings.settingsItemsOrder
+diff --git a/Ghostgram/Features/Messages/BUILD b/Ghostgram/Features/Messages/BUILD
+--- a/Ghostgram/Features/Messages/BUILD
++++ b/Ghostgram/Features/Messages/BUILD
+@@ -18,6 +18,7 @@
+         "//Ghostgram/GGHooks:GGHooks",
+         "//Ghostgram/GGSettingsUI:GGSettingsUI",
+         "//Ghostgram/Features/Shared:GGFeaturesShared",
++        "//Ghostgram/Features/Appearance:GGAppearanceSettings",
+         "//submodules/SSignalKit/SwiftSignalKit:SwiftSignalKit",
+         "//submodules/Postbox:Postbox",
+         "//submodules/TelegramCore:TelegramCore",
 diff --git a/Ghostgram/Features/Messages/Sources/Assistant/GGAssistantCore.swift b/Ghostgram/Features/Messages/Sources/Assistant/GGAssistantCore.swift
 new file mode 100644
 --- /dev/null
@@ -2018,7 +2029,7 @@ new file mode 100644
 +import GGFeaturesShared
 +
 +enum GGAssistantMenu {
-+    private static func eligible(_ m: Message) -> Bool {
++    static func eligible(_ m: Message) -> Bool {
 +        guard m.id.namespace == Namespaces.Message.Cloud, m.id.id > 0,
 +              m.id.peerId.namespace != Namespaces.Peer.SecretChat,
 +              !m.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -2033,7 +2044,7 @@ new file mode 100644
 +        return true
 +    }
 +
-+    private static func line(_ m: Message) -> GGAssistantLine {
++    static func line(_ m: Message) -> GGAssistantLine {
 +        let outgoing = !m.flags.contains(.Incoming)
 +        var name = ""
 +        if let author = m.author as? TelegramUser {
@@ -3135,11 +3146,12 @@ new file mode 100644
 diff --git a/Ghostgram/Features/Messages/Sources/GGMessagesModule.swift b/Ghostgram/Features/Messages/Sources/GGMessagesModule.swift
 --- a/Ghostgram/Features/Messages/Sources/GGMessagesModule.swift
 +++ b/Ghostgram/Features/Messages/Sources/GGMessagesModule.swift
-@@ -22,6 +22,7 @@
+@@ -22,6 +22,8 @@
          GGTranslateBeforeSending.register()
          GGPhotoTranslation.register()
          GGTranslationMenu.register()
 +        GGAssistantMenu.register()
++        GGPluginHooks.register()
          GGTranslationQuickAction.register()
          GGMessageMenuCustomization.register()
          GGInputAndGestures.register()
@@ -3157,6 +3169,1516 @@ diff --git a/Ghostgram/Features/Messages/Sources/Menu/GGMessagesMenu.swift b/Gho
          GGMenuRegistry.register(GGMenuRow(id: "notifications.pinned", section: section, order: 100, title: { GGStrings.Notifications.Menu.pinned }, kind: .choice(.global(GGMessagesSettings.pinnedNotifications), options: options)))
          GGMenuRegistry.register(GGMenuRow(id: "notifications.mentions", section: section, order: 200, title: { GGStrings.Notifications.Menu.mentions }, kind: .choice(.global(GGMessagesSettings.mentionNotifications), options: options)))
          GGMenuRegistry.register(tab: GGMenuTabDescriptor(id: GGMessagesMenu.exceptionsTab, parent: .category(.messages), title: { GGStrings.Notifications.Exceptions.title }, makeScreen: { context in
+diff --git a/Ghostgram/Features/Messages/Sources/Plugins/GGPluginCore.swift b/Ghostgram/Features/Messages/Sources/Plugins/GGPluginCore.swift
+new file mode 100644
+--- /dev/null
++++ b/Ghostgram/Features/Messages/Sources/Plugins/GGPluginCore.swift
+@@ -0,0 +1,309 @@
++import Foundation
++
++enum GGPluginFailure: Error, LocalizedError {
++    case invalid, unsupported, limit, duplicate, disabled, empty, noLinks, expression, units, time, storage, template
++
++    var errorDescription: String? {
++        switch self {
++        case .invalid: return "Проверь формат файла, название, команду и шаги плагина."
++        case .unsupported: return "Этот плагин требует неподдерживаемых возможностей. На iPhone доступны .ggplugin и простые текстовые команды .plugin. Java, Xposed, .elyx и произвольный Python не запускаются."
++        case .limit: return "Слишком большой файл или результат. Лимит файла — 48 КБ, результата — 4096 символов."
++        case .duplicate: return "Такой идентификатор или команда уже есть. Сначала удали старый плагин или измени команду."
++        case .disabled: return "Плагин выключен. Включи его в настройках Ghostgram."
++        case .empty: return "Добавь текст после команды."
++        case .noLinks: return "В тексте нет ссылок HTTP или HTTPS."
++        case .expression: return "Пример вычисления — .calc (350 + 150) / 2. Делить на ноль нельзя."
++        case .units: return "Примеры — .unit 10 км mi, .unit 72 F C, .unit 100 кг г. Выбери единицы одной величины."
++        case .time: return "Пример — .time 18:30 Москва Лондон. Можно указать UTC, город или зону Europe/Paris."
++        case .storage: return "Не удалось сохранить изменения. Проверь свободное место и попробуй ещё раз."
++        case .template: return "Пример шаблона — «Привет, {text}!» Используй {text} для подстановки текста."
++        }
++    }
++}
++
++struct GGPluginInput {
++    let text: String
++    var author: String = ""
++    var messageID: Int32?
++    var timestamp: Int32?
++    var edited: Int32?
++    var replyID: Int32?
++    var forwarded: Bool = false
++
++    var details: String {
++        var rows = [String]()
++        if !author.isEmpty { rows.append(author) }
++        if let messageID { rows.append("ID сообщения · \(messageID)") }
++        if let timestamp { rows.append("Отправлено · " + Self.date(timestamp)) }
++        if let edited { rows.append("Изменено · " + Self.date(edited)) }
++        if let replyID { rows.append("Ответ на сообщение · \(replyID)") }
++        if forwarded { rows.append("Пересланное сообщение") }
++        rows.append("Слов · \(text.split(whereSeparator: { $0.isWhitespace }).count)")
++        rows.append("Символов · \(text.count)")
++        rows.append("Строк · \(text.split(omittingEmptySubsequences: false, whereSeparator: { $0.isNewline }).count)")
++        return rows.joined(separator: "\n")
++    }
++
++    static func date(_ value: Int32) -> String {
++        let formatter = DateFormatter()
++        formatter.locale = Locale(identifier: "ru_RU")
++        formatter.dateFormat = "dd.MM.yyyy · HH:mm:ss"
++        return formatter.string(from: Date(timeIntervalSince1970: TimeInterval(value)))
++    }
++}
++
++struct GGPluginStep: Codable, Equatable {
++    enum Kind: String, Codable {
++        case trim, upper, lower, title, swapLayout, cleanLinks, links, tidy, quote, template, replace
++        case calc, unit, time, details, antiZalgo
++    }
++    let kind: Kind
++    var text: String?
++    var from: String?
++    var to: String?
++
++    var label: String {
++        switch kind {
++        case .trim: return "Убрать пробелы с краёв"
++        case .upper: return "ЗАГЛАВНЫМИ"
++        case .lower: return "строчными"
++        case .title: return "С Заглавных Букв"
++        case .swapLayout: return "Сменить раскладку RU ⇄ EN"
++        case .cleanLinks: return "Убрать метки отслеживания"
++        case .links: return "Собрать ссылки"
++        case .tidy: return "Убрать лишние пробелы"
++        case .quote: return "Оформить цитату"
++        case .template: return "Шаблон · \(text ?? "")"
++        case .replace: return "Замена «\(from ?? "")» → «\(to ?? "")»"
++        case .calc: return "Вычислить выражение"
++        case .unit: return "Перевести единицы измерения"
++        case .time: return "Сравнить время в городах"
++        case .details: return "Показать сведения"
++        case .antiZalgo: return "Убрать повторяющиеся надстрочные знаки"
++        }
++    }
++}
++
++struct GGTextPlugin: Codable, Equatable, Identifiable {
++    let format: Int
++    let id: String
++    var name: String
++    var command: String
++    var steps: [GGPluginStep]
++    var author: String?
++    var version: String?
++
++    var example: String {
++        let argument: String
++        switch steps.first?.kind {
++        case .calc: argument = "(125 + 75) × 3"
++        case .unit: argument = "10 км mi"
++        case .time: argument = "18:30 Москва Лондон"
++        case .swapLayout: argument = "Ghbdtn!"
++        case .links, .cleanLinks: argument = "https://example.org/p?id=5&utm_source=tg"
++        case .antiZalgo: argument = "П̆̆̆р̆̆̆ивет"
++        case .tidy: argument = "Раз    два    три"
++        case .template: argument = "Саша"
++        default: argument = "Привет, мир!"
++        }
++        return command + " " + argument
++    }
++
++    var icon: String {
++        switch steps.first?.kind {
++        case .details: return "info.circle"
++        case .calc: return "plus.forwardslash.minus"
++        case .unit: return "ruler"
++        case .time: return "globe"
++        case .quote: return "text.quote"
++        case .swapLayout: return "keyboard"
++        case .cleanLinks: return "link.badge.plus"
++        case .links: return "link"
++        case .antiZalgo: return "wand.and.stars"
++        case .tidy: return "text.alignleft"
++        default: return "puzzlepiece.extension"
++        }
++    }
++
++    static let defaults: [GGTextPlugin] = {
++        func item(_ kind: GGPluginStep.Kind, _ name: String, _ command: String) -> GGTextPlugin {
++            GGTextPlugin(format: 1, id: "gg_" + kind.rawValue, name: name, command: command, steps: [GGPluginStep(kind: kind)])
++        }
++        return [
++            item(.details, "Информация о сообщении", ".info"),
++            item(.quote, "Цитата с автором", ".quote"),
++            item(.cleanLinks, "Чистые ссылки", ".clean"),
++            item(.links, "Все ссылки", ".links"),
++            item(.swapLayout, "Сменить раскладку", ".fix"),
++            item(.calc, "Калькулятор", ".calc"),
++            item(.unit, "Перевод единиц", ".unit"),
++            item(.time, "Часовые пояса", ".time"),
++            item(.antiZalgo, "Убрать Zalgo", ".zalgo"),
++            item(.tidy, "Убрать лишние пробелы", ".tidy")
++        ]
++    }()
++
++    static func validID(_ id: String) -> Bool {
++        let chars = Array(id.utf8)
++        func letter(_ b: UInt8) -> Bool { (65...90).contains(b) || (97...122).contains(b) }
++        return (2...32).contains(chars.count) && letter(chars[0]) &&
++            chars.allSatisfy { letter($0) || (48...57).contains($0) || $0 == 95 || $0 == 45 }
++    }
++
++    private static func plain(_ text: String, max: Int, multiline: Bool = false) -> Bool {
++        guard text.utf8.count <= max else { return false }
++        return text.unicodeScalars.allSatisfy { scalar in
++            if multiline && scalar.value == 10 { return true }
++            return !CharacterSet.controlCharacters.contains(scalar) && !CharacterSet.newlines.contains(scalar)
++        }
++    }
++
++    func validate() throws {
++        guard format == 1, Self.validID(id), !id.lowercased().hasPrefix("gg_"),
++              Self.plain(name, max: 120), !name.trimmingCharacters(in: .whitespaces).isEmpty,
++              command.first == ".", command == command.lowercased(), command != ".plugins",
++              Self.validID(String(command.dropFirst())), (1...8).contains(steps.count),
++              Self.plain(author ?? "", max: 100), Self.plain(version ?? "", max: 32) else { throw GGPluginFailure.invalid }
++        for step in steps {
++            switch step.kind {
++            case .template:
++                guard let pattern = step.text, !pattern.isEmpty, Self.plain(pattern, max: 1024, multiline: true),
++                      step.from == nil, step.to == nil else { throw GGPluginFailure.template }
++                let parts = pattern.components(separatedBy: "{text}")
++                guard parts.count <= 5, parts.allSatisfy({ !$0.contains("{") && !$0.contains("}") }) else { throw GGPluginFailure.template }
++            case .replace:
++                guard let find = step.from, let replacement = step.to, step.text == nil, !find.isEmpty,
++                      Self.plain(find, max: 128, multiline: true), Self.plain(replacement, max: 256, multiline: true) else { throw GGPluginFailure.invalid }
++            case .details: throw GGPluginFailure.unsupported
++            default:
++                guard step.text == nil, step.from == nil, step.to == nil else { throw GGPluginFailure.invalid }
++            }
++        }
++    }
++
++    func run(_ input: GGPluginInput) throws -> String {
++        guard input.text.utf16.count <= 16384 else { throw GGPluginFailure.limit }
++        var result = input.text
++        for step in steps {
++            switch step.kind {
++            case .trim: result = result.trimmingCharacters(in: .whitespacesAndNewlines)
++            case .upper: result = result.uppercased()
++            case .lower: result = result.lowercased()
++            case .title: result = result.capitalized
++            case .swapLayout: result = GGPluginText.layout(result)
++            case .cleanLinks: result = try GGPluginText.urls(result, onlyLinks: false)
++            case .links: result = try GGPluginText.urls(result, onlyLinks: true)
++            case .tidy: result = result.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
++            case .antiZalgo: result = GGPluginText.filterMarks(result)
++            case .quote:
++                let lines = result.components(separatedBy: .newlines).map { "› " + $0 }.joined(separator: "\n")
++                result = input.author.isEmpty ? lines : lines + "\n— " + input.author
++            case .template:
++                guard let pattern = step.text else { throw GGPluginFailure.template }
++                result = pattern.replacingOccurrences(of: "{text}", with: result, options: .literal)
++            case .replace:
++                guard let find = step.from, !find.isEmpty, let replacement = step.to else { throw GGPluginFailure.invalid }
++                let parts = result.components(separatedBy: find)
++                guard (parts.count - 1) * replacement.utf16.count <= 4096 else { throw GGPluginFailure.limit }
++                result = parts.joined(separator: replacement)
++            case .calc: result = try GGPluginMath.calculate(result)
++            case .unit: result = try GGPluginMath.convert(result)
++            case .time: result = try GGPluginMath.time(result)
++            case .details: result = input.details
++            }
++            guard result.utf16.count <= 4096 else { throw GGPluginFailure.limit }
++        }
++        guard !result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw GGPluginFailure.empty }
++        return result
++    }
++}
++
++enum GGPluginText {
++    private static let keyMap: [Character: Character] = {
++        let latin = "qwertyuiop[]asdfghjkl;'zxcvbnm,." + "QWERTYUIOP{}ASDFGHJKL:\"ZXCVBNM<>"
++        let cyrillic = "йцукенгшщзхъфывапролджэячсмитьбю" + "ЙЦУКЕНГШЩЗХЪФЫВАПРОЛДЖЭЯЧСМИТЬБЮ"
++        var table: [Character: Character] = [:]
++        for (a, b) in zip(latin, cyrillic) { table[a] = b; table[b] = a }
++        return table
++    }()
++
++    static func layout(_ input: String) -> String {
++        let latin = input.filter { $0.isASCII && $0.isLetter }.count
++        let ru = input.filter { !$0.isASCII && keyMap[$0] != nil }.count
++        return String(input.map { c in
++            guard let next = keyMap[c], (latin >= ru ? c.isASCII : !c.isASCII) else { return c }
++            return next
++        })
++    }
++
++    static func filterMarks(_ input: String) -> String {
++        var output = String.UnicodeScalarView()
++        var sequence = 0
++        for scalar in input.unicodeScalars {
++            switch scalar.value {
++            case 0x300...0x36f, 0x1ab0...0x1aff, 0x1dc0...0x1dff, 0x20d0...0x20f0, 0xfe20...0xfe2f:
++                sequence += 1
++                if sequence > 1 { continue }
++            default: sequence = 0
++            }
++            output.append(scalar)
++        }
++        return String(output)
++    }
++
++    static func urls(_ input: String, onlyLinks: Bool) throws -> String {
++        let regex = try NSRegularExpression(pattern: #"https?://[^\s<>"«»]+"#, options: [.caseInsensitive])
++        let ranges = regex.matches(in: input, range: NSRange(input.startIndex..., in: input))
++        var links: [String] = []
++        let output = NSMutableString(string: input)
++        for match in ranges.reversed() {
++            let candidate = (input as NSString).substring(with: match.range)
++            var url = candidate
++            var surplus = [Character: Int]()
++            for c in candidate {
++                switch c {
++                case "(": surplus[")", default: 0] -= 1
++                case "[": surplus["]", default: 0] -= 1
++                case "{": surplus["}", default: 0] -= 1
++                case ")", "]", "}": surplus[c, default: 0] += 1
++                default: break
++                }
++            }
++            while let last = url.last, ".,!?:;…)]}".contains(last) {
++                if ")]}".contains(last) {
++                    guard surplus[last, default: 0] > 0 else { break }
++                    surplus[last, default: 0] -= 1
++                }
++                url.removeLast()
++            }
++            guard let parts = URLComponents(string: url), let host = parts.host, !host.isEmpty else { continue }
++            links.append(url)
++            if onlyLinks { continue }
++            // Keep original escaping, order, fragments and signed download URLs intact.
++            guard let question = url.firstIndex(of: "?") else { continue }
++            let fragment = url.firstIndex(of: "#") ?? url.endIndex
++            guard question < fragment else { continue }
++            let fields = url[url.index(after: question)..<fragment].split(separator: "&", omittingEmptySubsequences: false)
++            func key(_ field: Substring) -> String {
++                let raw = String(field.prefix(while: { $0 != "=" }))
++                return (raw.removingPercentEncoding ?? raw).lowercased()
++            }
++            let signed: Set<String> = ["signature", "sig", "x-amz-signature", "x-goog-signature", "oauth_signature"]
++            if fields.contains(where: { signed.contains(key($0)) }) { continue }
++            let tracking: Set<String> = ["fbclid", "gclid", "dclid", "yclid", "msclkid", "igshid", "mc_eid", "mc_cid", "_hsenc", "_hsmi"]
++            let kept = fields.filter { field in
++                let name = key(field)
++                return !tracking.contains(name) && !name.hasPrefix("utm_")
++            }
++            if kept.count == fields.count { continue }
++            let target = String(url[..<question]) + (kept.isEmpty ? "" : "?" + kept.joined(separator: "&")) + String(url[fragment...])
++            output.replaceCharacters(in: NSRange(location: match.range.location, length: url.utf16.count), with: target)
++        }
++        guard !links.isEmpty else { throw GGPluginFailure.noLinks }
++        if onlyLinks {
++            var seen = Set<String>()
++            return links.reversed().filter { seen.insert($0).inserted }.joined(separator: "\n")
++        }
++        return output as String
++    }
++}
+diff --git a/Ghostgram/Features/Messages/Sources/Plugins/GGPluginEditor.swift b/Ghostgram/Features/Messages/Sources/Plugins/GGPluginEditor.swift
+new file mode 100644
+--- /dev/null
++++ b/Ghostgram/Features/Messages/Sources/Plugins/GGPluginEditor.swift
+@@ -0,0 +1,183 @@
++import Foundation
++import SwiftUI
++import UIKit
++
++@available(iOS 15.0, *)
++struct GGPluginDetail: View {
++    @ObservedObject var model: GGPluginModel
++    let id: String
++    @Environment(\.dismiss) private var dismiss
++    @State private var deleting = false
++
++    var body: some View {
++        List {
++            if let plugin = model.prefs.all.first(where: { $0.id == id }) {
++                Section {
++                    Toggle("Включён", isOn: model.enabled(plugin))
++                    Toggle("Закрепить в меню сообщения", isOn: model.pin(plugin))
++                        .disabled(model.prefs.pinned.count == 2 && !model.prefs.pinned.contains(id))
++                } footer: { Text("Можно закрепить два плагина. Выключенные действия скрыты.") }
++                GGPluginDescription(plugin: plugin)
++                if model.prefs.installed.contains(plugin) {
++                    Section {
++                        Button(action: { model.panel = .editor(plugin) }) {
++                            Label("Изменить", systemImage: "pencil")
++                        }
++                        Button(action: { model.export(plugin) }) {
++                            Label("Поделиться .ggplugin", systemImage: "square.and.arrow.up")
++                        }
++                        Button(role: .destructive, action: { deleting = true }) {
++                            Label("Удалить", systemImage: "trash")
++                        }
++                    }
++                }
++                if let warning = model.notice { Text(warning).font(.callout).foregroundColor(.orange) }
++            }
++        }
++        .navigationTitle(model.prefs.all.first(where: { $0.id == id })?.name ?? "Плагин")
++        .navigationBarTitleDisplayMode(.inline)
++        .confirmationDialog("Удалить плагин из этого аккаунта?", isPresented: $deleting, titleVisibility: .visible) {
++            Button("Удалить", role: .destructive) {
++                if model.change({ $0.uninstall(id) }) { dismiss() }
++            }
++            Button("Отмена", role: .cancel) {}
++        }
++    }
++}
++
++@available(iOS 15.0, *)
++private struct GGPluginDescription: View {
++    let plugin: GGTextPlugin
++    var body: some View {
++        Section {
++            Text(plugin.example).font(.system(.body, design: .monospaced)).textSelection(.enabled)
++            if let output = try? plugin.run(GGPluginInput(text: String(plugin.example.dropFirst(plugin.command.count + 1)))) {
++                Label(output, systemImage: "arrow.turn.down.right").foregroundStyle(.secondary)
++            }
++        } header: { Text("Пример команды") }
++        Section {
++            ForEach(plugin.steps.indices, id: \.self) { index in
++                HStack(alignment: .firstTextBaseline) {
++                    Text("\(index + 1)").foregroundStyle(.secondary).monospacedDigit()
++                    Text(plugin.steps[index].label)
++                }
++            }
++        } header: { Text("Что делает плагин") } footer: {
++            Text("Обрабатывает выбранное сообщение или введённый текст на iPhone. Нет доступа к сети и остальной переписке.")
++        }
++    }
++}
++
++@available(iOS 15.0, *)
++struct GGPluginInstall: View {
++    @ObservedObject var model: GGPluginModel
++    let plugin: GGTextPlugin
++    @State private var error: String?
++    private var previous: GGTextPlugin? { model.prefs.installed.first { $0.id == plugin.id } }
++    var body: some View {
++        NavigationView {
++            List {
++                Section {
++                    Label(plugin.name, systemImage: plugin.icon).font(.headline)
++                    Text(plugin.command).font(.system(.body, design: .monospaced))
++                    if let author = plugin.author { Text("Автор по данным файла · " + author) }
++                    if let version = plugin.version { Text("Версия · " + version) }
++                    if let previous {
++                        Text("Заменит «\(previous.name)» (\(previous.command)) с тем же ID. Проверь шаги ниже.")
++                            .font(.callout).foregroundColor(.orange)
++                    }
++                }
++                GGPluginDescription(plugin: plugin)
++                Section {
++                    if let error { Text(error).foregroundColor(.red) }
++                    Button(previous == nil ? "Установить" : "Заменить плагин") {
++                        if model.change({ try $0.install(plugin, replacing: previous?.id) }) {
++                            model.panel = nil
++                            model.notice = "Установлено · " + plugin.name + "\n" + plugin.example
++                        } else { error = model.notice }
++                    }
++                }
++            }
++            .navigationTitle("Проверка плагина")
++            .navigationBarTitleDisplayMode(.inline)
++            .toolbar {
++                ToolbarItem(placement: .cancellationAction) { Button("Отмена") { model.panel = nil } }
++            }
++        }.navigationViewStyle(.stack)
++    }
++}
++
++@available(iOS 15.0, *)
++struct GGPluginEditor: View {
++    @ObservedObject var model: GGPluginModel
++    let editing: GGTextPlugin?
++    @State private var name: String
++    @State private var command: String
++    @State private var pattern: String
++    @State private var error: String?
++    private var isTemplate: Bool {
++        guard let editing else { return true }
++        return editing.steps.count == 1 && editing.steps.first?.kind == .template
++    }
++
++    init(model: GGPluginModel, editing: GGTextPlugin?) {
++        self.model = model
++        self.editing = editing
++        _name = State(initialValue: editing?.name ?? "")
++        _command = State(initialValue: editing?.command ?? ".")
++        _pattern = State(initialValue: editing?.steps.first?.text ?? "Привет, {text}!")
++    }
++
++    var body: some View {
++        NavigationView {
++            Form {
++                Section {
++                    TextField("Название", text: $name)
++                    TextField(".hello", text: $command).textInputAutocapitalization(.never).disableAutocorrection(true)
++                } header: { Text("Своя команда") } footer: {
++                    Text("После точки от 2 до 32 латинских букв, цифр, дефисов или подчёркиваний. Начни с буквы.")
++                }
++                if isTemplate {
++                    Section {
++                        TextEditor(text: $pattern).frame(minHeight: 100)
++                    } header: { Text("Шаблон") } footer: {
++                        Text("Вместо {text} подставится текст сообщения или всё после команды. Можно оставить только готовый ответ.")
++                    }
++                    Section {
++                        Text(command + " Саша").font(.system(.callout, design: .monospaced))
++                        Text(pattern.replacingOccurrences(of: "{text}", with: "Саша")).foregroundStyle(.secondary)
++                    } header: { Text("Пример") }
++                } else if let editing { GGPluginDescription(plugin: editing) }
++                if let error { Text(error).foregroundColor(.red) }
++            }
++            .navigationTitle(editing == nil ? "Новая команда" : "Изменить команду")
++            .navigationBarTitleDisplayMode(.inline)
++            .toolbar {
++                ToolbarItem(placement: .cancellationAction) { Button("Отмена") { model.panel = nil } }
++                ToolbarItem(placement: .confirmationAction) { Button("Сохранить") { save() } }
++            }
++        }.navigationViewStyle(.stack)
++    }
++
++    private func save() {
++        var item = editing ?? GGTextPlugin(format: 1, id: "custom_" + String(UUID().uuidString.prefix(16)),
++                                            name: "", command: "", steps: [])
++        item.name = name.trimmingCharacters(in: .whitespacesAndNewlines)
++        let raw = command.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
++        item.command = raw.hasPrefix(".") ? raw : "." + raw
++        if isTemplate { item.steps = [.init(kind: .template, text: pattern)] }
++        if model.change({ try $0.install(item, replacing: editing?.id) }) {
++            model.notice = nil
++            model.panel = nil
++        } else { error = model.notice }
++    }
++}
++
++@available(iOS 15.0, *)
++struct GGPluginShare: UIViewControllerRepresentable {
++    let url: URL
++    func makeUIViewController(context: Context) -> UIActivityViewController {
++        UIActivityViewController(activityItems: [url], applicationActivities: nil)
++    }
++    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
++}
+diff --git a/Ghostgram/Features/Messages/Sources/Plugins/GGPluginHooks.swift b/Ghostgram/Features/Messages/Sources/Plugins/GGPluginHooks.swift
+new file mode 100644
+--- /dev/null
++++ b/Ghostgram/Features/Messages/Sources/Plugins/GGPluginHooks.swift
+@@ -0,0 +1,141 @@
++import Foundation
++import UIKit
++import SwiftUI
++import Display
++import SwiftSignalKit
++import Postbox
++import TelegramCore
++import TelegramPresentationData
++import AccountContext
++import ContextUI
++import TextFormat
++import GGCore
++import GGHooks
++import GGSettingsUI
++import GGFeaturesShared
++import GGAppearanceSettings
++
++enum GGPluginHooks {
++    static func register() {
++        guard #available(iOS 15.0, *) else { return }
++        let group = GGMenuSectionID("messages.plugins")
++        GGMenuRegistry.register(section: GGMenuSectionDescriptor(
++            id: group, screen: .category(.messages), order: 250, header: { "exteraGram" }
++        ))
++        GGMenuRegistry.register(GGMenuRow(
++            id: "plugins.open", section: group, order: 100,
++            title: { "Плагины" }, subtitle: { "Быстрые команды, меню сообщений и оформление" },
++            icon: .system("puzzlepiece.extension"),
++            kind: .action({ menu in DispatchQueue.main.async { show(menu.context, menu: menu) } }),
++            searchKeywords: { ["exteraGram", "плагины", "команды", "калькулятор", "шаблоны", "раскладка", "plugins"] }
++        ))
++        GGAccountHooks.accountWillBeRemoved.register({ id in GGPluginRegistry.shared.erase(id.gg.rawValue) })
++        GGMessageMenuHooks.items.register({ menu in
++            guard !menu.isCopyProtectionEnabled,
++                  let message = menu.messages.first(where: { GGAssistantMenu.eligible($0) }),
++                  GGChatProtection.isLockable(message.id.peerId) else { return [] }
++            let context = menu.context
++            let id = message.id
++            let allowed = {
++                !GGContentPrivacyHooks.hidesContent(accountId: context.account.id, peerId: id.peerId)
++            }
++            let state = GGPluginRegistry.shared.state(context.account.id.gg.rawValue)
++            guard state.enabled, allowed() else { return [] }
++            let line = GGAssistantMenu.line(message)
++            let input = GGPluginInput(text: line.text, author: line.author, messageID: line.id,
++                timestamp: line.date, edited: message.editedTime, replyID: line.replyTo, forwarded: message.forwardInfo != nil)
++            func entry(_ plugin: GGTextPlugin?) -> GGMessageMenuEntry {
++                let action = ContextMenuActionItem(id: AnyHashable("gg.plugins." + (plugin?.id ?? "gg_menu")),
++                    text: plugin?.name ?? "Плагины", icon: { theme in
++                        generateTintedImage(image: UIImage(systemName: plugin?.icon ?? "puzzlepiece.extension"),
++                                            color: theme.contextMenu.primaryColor)
++                    }, action: { _, finish in
++                        finish(.default)
++                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
++                            guard allowed() else { return }
++                            show(context, input: input, selected: plugin?.id, allowed: allowed)
++                        }
++                    })
++                return GGMessageMenuEntry(position: state.menuOnTop ? .top : .bottom, item: .action(action))
++            }
++            let active = state.active
++            let pins = state.pinned.compactMap { key in active.first(where: { $0.id == key }) }
++            return pins.map { entry($0) } + [entry(nil)]
++        }, order: 285)
++        GGChatScreenHooks.willSendText.register({ request, _ in
++            let input = request.state.inputText
++            guard !request.isEditing, input.string.first == ".", let peer = request.chatLocation.peerId,
++                  peer.namespace != Namespaces.Peer.SecretChat else { return false }
++            let context = request.context
++            let prefs = GGPluginRegistry.shared.state(context.account.id.gg.rawValue)
++            let event = prefs.intercept(input.string)
++            if event == .ignore { return false }
++            guard chatInputContent(from: input) == request.state.content, generateChatInputTextEntities(input).isEmpty else {
++                DispatchQueue.main.async {
++                    show(context, notice: "Используй команду без форматирования, вложений и специальных эмодзи. Черновик сохранён.")
++                }
++                return true
++            }
++            // Take over this send. Never enqueue the command or its result.
++            switch event {
++            case .ignore: return false
++            case .manager:
++                request.replace(ChatTextInputState(inputText: NSAttributedString(string: "")))
++                DispatchQueue.main.async { show(context) }
++            case let .draft(value):
++                request.replace(ChatTextInputState(inputText: NSAttributedString(string: value)))
++            case let .problem(reason):
++                DispatchQueue.main.async { show(context, notice: reason) }
++            }
++            return true
++        }, order: -1500)
++        GGChatScreenHooks.openDocument.register({ request in
++            let name = request.fileName
++            guard ["plugin", "ggplugin", "elyx"].contains((name as NSString).pathExtension.lowercased()) else { return false }
++            let url = URL(fileURLWithPath: request.path)
++            DispatchQueue.main.async { show(request.context, incoming: (url, name)) }
++            return true
++        })
++    }
++
++    @available(iOS 15.0, *)
++    @MainActor private static func show(_ context: AccountContext, menu: GGMenuContext? = nil,
++        input: GGPluginInput? = nil, selected: String? = nil, incoming: (URL, String)? = nil,
++        notice: String? = nil, allowed: @escaping () -> Bool = { true }) {
++        guard allowed() else { return }
++        let key = context.account.id.gg.rawValue
++        func option(_ title: String, _ setting: GGSetting<Bool>) -> GGPluginAppearanceOption {
++            GGPluginAppearanceOption(title: title, current: setting.value, change: { setting.set($0) })
++        }
++        let options = [
++            option("Секунды во времени сообщений", GGAppearanceSettings.secondsInTime),
++            option("Широкие посты в каналах", GGAppearanceSettings.wideChannelPosts),
++            option("Скрывать число просмотров", GGAppearanceSettings.hideViewCounts),
++            option("Пузырьки без хвостиков", GGAppearanceSettings.bubbleHideTails),
++            option("Индикатор онлайн у аватарок", GGAppearanceSettings.authorOnlineIndicator)
++        ]
++        let model = GGPluginModel(key: key, input: input, options: options, allowed: allowed)
++        let host = UIHostingController(rootView: GGPluginRoot(model: model))
++        host.modalPresentationStyle = .pageSheet
++        host.sheetPresentationController?.detents = [.large()]
++        host.sheetPresentationController?.prefersGrabberVisible = true
++        model.close = { [weak host] in host?.dismiss(animated: true) }
++        let observer = (context.sharedContext.activeAccountContexts |> deliverOnMainQueue).start(next: { [weak model, weak host] state in
++            let nextKey = state.primary?.account.id.gg.rawValue
++            DispatchQueue.main.async {
++                if nextKey != key {
++                    model?.invalidated = true
++                    host?.presentingViewController?.dismiss(animated: false)
++                }
++            }
++        })
++        model.cleanup = { observer.dispose() }
++        if let menu { menu.presentNative(host) }
++        else { context.sharedContext.applicationBindings.presentNativeController(host) }
++        model.notice = notice
++        if let selected, let plugin = model.prefs.active.first(where: { $0.id == selected }) {
++            model.apply(plugin)
++        }
++        if let incoming { model.load(incoming.0, name: incoming.1) }
++    }
++}
+diff --git a/Ghostgram/Features/Messages/Sources/Plugins/GGPluginImport.swift b/Ghostgram/Features/Messages/Sources/Plugins/GGPluginImport.swift
+new file mode 100644
+--- /dev/null
++++ b/Ghostgram/Features/Messages/Sources/Plugins/GGPluginImport.swift
+@@ -0,0 +1,169 @@
++import Foundation
++
++enum GGPluginImport {
++    static let maximumBytes = 48 * 1024
++
++    static func read(_ url: URL, name: String) throws -> GGTextPlugin {
++        guard url.isFileURL else { throw GGPluginFailure.invalid }
++        #if canImport(UIKit)
++        let access = url.startAccessingSecurityScopedResource()
++        defer { if access { url.stopAccessingSecurityScopedResource() } }
++        #endif
++        let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
++        guard values.isRegularFile == true, (values.fileSize ?? 0) <= maximumBytes else { throw GGPluginFailure.limit }
++        let file = try FileHandle(forReadingFrom: url)
++        defer { try? file.close() }
++        var data = Data()
++        while data.count <= maximumBytes, let part = try file.read(upToCount: maximumBytes + 1 - data.count), !part.isEmpty {
++            data.append(part)
++        }
++        return try decode(data, name: name)
++    }
++
++    static func decode(_ data: Data, name: String) throws -> GGTextPlugin {
++        guard data.count <= maximumBytes else { throw GGPluginFailure.limit }
++        let suffix = (name as NSString).pathExtension.lowercased()
++        let plugin: GGTextPlugin
++        switch suffix {
++        case "ggplugin", "json":
++            guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
++                  Set(object.keys).isSubset(of: ["format", "name", "id", "command", "steps", "author", "version"]),
++                  let steps = object["steps"] as? [[String: Any]],
++                  steps.allSatisfy({ Set($0.keys).isSubset(of: ["kind", "from", "to", "text"]) }),
++                  let decoded = try? JSONDecoder().decode(GGTextPlugin.self, from: data) else { throw GGPluginFailure.invalid }
++            plugin = decoded
++        case "plugin", "py":
++            guard let source = String(data: data, encoding: .utf8) else { throw GGPluginFailure.unsupported }
++            plugin = try GGExteraTextAdapter.translate(source)
++        default: throw GGPluginFailure.unsupported
++        }
++        try plugin.validate()
++        return plugin
++    }
++
++    static func export(_ plugin: GGTextPlugin) throws -> Data {
++        try plugin.validate()
++        let encoder = JSONEncoder()
++        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
++        return try encoder.encode(plugin)
++    }
++}
++
++/// A static adapter for two simple BasePlugin command shapes. No Python interpreter.
++/// Only literal values and explicitly understood transformations reach the registry.
++private enum GGExteraTextAdapter {
++    private static func match(_ pattern: String, _ line: String) -> [String]? {
++        guard let expression = try? NSRegularExpression(pattern: "^(?:" + pattern + ")$"),
++              let found = expression.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)) else { return nil }
++        return (1..<found.numberOfRanges).map { i in
++            let r = found.range(at: i)
++            return r.location == NSNotFound ? "" : (line as NSString).substring(with: r)
++        }
++    }
++    private static func literal(_ value: String) -> String? {
++        guard value.count >= 2, let first = value.first, first == value.last, first == "\"" || first == "'" else { return nil }
++        if first == "\"" { return try? JSONDecoder().decode(String.self, from: Data(value.utf8)) }
++        let text = String(value.dropFirst().dropLast())
++        return text.contains("'") || text.contains("\\") ? nil : text
++    }
++
++    static func translate(_ source: String) throws -> GGTextPlugin {
++        let lines = source.split(whereSeparator: { $0.isNewline }).map { String($0).trimmingCharacters(in: .whitespaces) }
++            .filter { !$0.isEmpty && !$0.hasPrefix("#") }
++        guard lines.count < 160, lines.allSatisfy({ $0.utf8.count <= 1400 }) else { throw GGPluginFailure.unsupported }
++        var constants: [String: String] = [:]
++        var body: [String] = []
++        var inClass = false
++        var hasImport = false
++        for line in lines {
++            if inClass { body.append(line); continue }
++            if let fields = match(#"from (base_plugin|typing|ui\.settings) import ([A-Za-z_, ]+)"#, line) {
++                let names = Set(fields[1].split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) })
++                let allowed: Set<String>
++                switch fields[0] {
++                case "base_plugin":
++                    allowed = ["BasePlugin", "HookResult", "HookStrategy"]
++                    hasImport = hasImport || names == allowed
++                case "typing": allowed = ["Any", "List"]
++                default: allowed = ["Header", "Input", "Text"]
++                }
++                guard names.isSubset(of: allowed) else { throw GGPluginFailure.unsupported }
++            } else if let fields = match(#"(__id__|__name__|__author__|__version__|__description__|__icon__|__min_version__|__app_version__|__sdk_version__|__category__|DEFAULT_TEMPLATE)\s*=\s*(.+)"#, line),
++                      let value = literal(fields[1]), constants[fields[0]] == nil {
++                constants[fields[0]] = value
++            } else if match(#"class [A-Za-z_][A-Za-z_0-9]*\(BasePlugin\):"#, line) != nil {
++                inClass = true
++            } else { throw GGPluginFailure.unsupported }
++        }
++        guard hasImport, let id = constants["__id__"], let name = constants["__name__"],
++              body.starts(with: ["def on_plugin_load(self):", "self.add_on_send_message_hook()"]),
++              let handler = body.firstIndex(where: {
++                match(#"def on_send_message_hook\(self, account(?:: int)?, params(?:: Any)?\)(?: -> HookResult)?:"#, $0) != nil
++              }) else { throw GGPluginFailure.unsupported }
++        let code = Array(body.dropFirst(handler + 1))
++        let prefix = Array(body.prefix(handler).dropFirst(2))
++        let modify = "return HookResult(strategy=HookStrategy.MODIFY, params=params)"
++        let none = "return HookResult()"
++        let command: String
++        var steps = [GGPluginStep]()
++        if let template = constants["DEFAULT_TEMPLATE"] {
++            // The greeting example in the exteraGram SDK. Ignore presentation labels
++            // and logging only, and require the exact message transformation shape.
++            guard prefix.allSatisfy({ line in
++                ["def create_settings(self) -> List[Any]:", "return [", "Input(", "Text(", "),", "]", "default=DEFAULT_TEMPLATE,"].contains(line) ||
++                match(#"self\.logger\.info\("[^"]*"\)|Header\(text="[^"]*"\),|(?:key|text|subtext|icon)="[^"]*","#, line) != nil
++            }), code.count == 16, code[0] == #"if not isinstance(getattr(params, "message", None), str):"#,
++                code[1] == none, code[2] == "raw_text = params.message.strip()",
++                let trigger = match(#"if not raw_text\.startswith\("(\.[a-z][a-z0-9_-]+)"\):"#, code[3]),
++                code[4] == none, code[5] == #"parts = raw_text.split(" ", 1)"#,
++                code[6] == #"name = parts[1].strip() if len(parts) > 1 else """#,
++                code[7] == "if not name:", code[8].hasPrefix("params.message = "), literal(String(code[8].dropFirst(17))) != nil,
++                code[9] == modify, code[10] == #"template = self.get_setting("template", DEFAULT_TEMPLATE)"#,
++                code[11] == "try:", code[12] == "params.message = template.format(name=name)",
++                code[13] == "except Exception:", code[14].hasPrefix("params.message = "),
++                literal(String(code[14].dropFirst(17))) != nil, code[15] == modify,
++                template.contains("{name}") else { throw GGPluginFailure.unsupported }
++            command = trigger[0]
++            steps = [.init(kind: .template, text: template.replacingOccurrences(of: "{name}", with: "{text}"))]
++        } else {
++            // Small portable command plugins can transform their argument with a
++            // chain of strip / upper / lower / title and literal replacements.
++            guard prefix.isEmpty, code.count >= 6, code.count <= 13, code.last == modify,
++                  code[0] == #"if not isinstance(getattr(params, "message", None), str):"# ||
++                    code[0] == "if not isinstance(params.message, str):",
++                  code[1] == none, code[3] == none,
++                  let trigger = match(#"if not params\.message\.startswith\(["'](\.[a-z][a-z0-9_-]+) ["']\):"#, code[2]),
++                  let expression = match(#"params\.message = params\.message\[(\d+):\](.*)"#, code[4]),
++                  Int(expression[0]) == trigger[0].count + 1 else { throw GGPluginFailure.unsupported }
++            command = trigger[0]
++            var chains = [expression[1]]
++            for statement in code.dropFirst(5).dropLast() {
++                let start = "params.message = params.message."
++                guard statement.hasPrefix(start) else { throw GGPluginFailure.unsupported }
++                chains.append(String(statement.dropFirst(start.count - 1)))
++            }
++            for var chain in chains {
++                while !chain.isEmpty {
++                    guard steps.count < 8 else { throw GGPluginFailure.limit }
++                    if let part = match(#"\.(strip|upper|lower|title)\(\)(.*)"#, chain) {
++                        let kind: GGPluginStep.Kind
++                        switch part[0] {
++                        case "strip": kind = .trim
++                        case "upper": kind = .upper
++                        case "lower": kind = .lower
++                        default: kind = .title
++                        }
++                        steps.append(.init(kind: kind))
++                        chain = part[1]
++                    } else if let part = match(#"\.replace\(("[^"\\]*"|'[^'\\]*'),\s*("[^"\\]*"|'[^'\\]*')\)(.*)"#, chain),
++                              let from = literal(part[0]), let to = literal(part[1]) {
++                        steps.append(.init(kind: .replace, from: from, to: to))
++                        chain = part[2]
++                    } else { throw GGPluginFailure.unsupported }
++                }
++            }
++        }
++        return GGTextPlugin(format: 1, id: id, name: name, command: command, steps: steps,
++                            author: constants["__author__"], version: constants["__version__"])
++    }
++}
+diff --git a/Ghostgram/Features/Messages/Sources/Plugins/GGPluginMath.swift b/Ghostgram/Features/Messages/Sources/Plugins/GGPluginMath.swift
+new file mode 100644
+--- /dev/null
++++ b/Ghostgram/Features/Messages/Sources/Plugins/GGPluginMath.swift
+@@ -0,0 +1,140 @@
++import Foundation
++
++enum GGPluginMath {
++    // A bounded arithmetic grammar. No evaluation of scripts, selectors or functions.
++    private struct Parser {
++        let data: [Character]
++        var index = 0
++        var depth = 0
++        var current: Character? { index < data.count ? data[index] : nil }
++        mutating func spaces() { while current?.isWhitespace == true { index += 1 } }
++        mutating func take(_ c: Character) -> Bool {
++            spaces()
++            if current == c { index += 1; return true }
++            return false
++        }
++
++        mutating func expression() throws -> Double {
++            var value = try product()
++            while true {
++                if take("+") { value += try product() }
++                else if take("-") { value -= try product() }
++                else { break }
++            }
++            return value
++        }
++
++        mutating func product() throws -> Double {
++            var value = try atom()
++            while true {
++                if take("*") { value *= try atom() }
++                else if take("/") {
++                    let divisor = try atom()
++                    guard divisor != 0 else { throw GGPluginFailure.expression }
++                    value /= divisor
++                } else { break }
++            }
++            return value
++        }
++
++        mutating func atom() throws -> Double {
++            let sign: Double = take("-") ? -1 : 1
++            let value: Double
++            if take("(") {
++                depth += 1
++                guard depth <= 20 else { throw GGPluginFailure.expression }
++                value = try expression()
++                guard take(")") else { throw GGPluginFailure.expression }
++                depth -= 1
++            } else {
++                spaces()
++                let start = index
++                while let c = current, c == "." || (c.isASCII && c.isNumber) { index += 1 }
++                guard let n = Double(String(data[start..<index])), n.isFinite else { throw GGPluginFailure.expression }
++                value = n
++            }
++            return sign * (take("%") ? value / 100 : value)
++        }
++    }
++
++    static func calculate(_ text: String) throws -> String {
++        guard text.utf8.count <= 512 else { throw GGPluginFailure.expression }
++        let normalized = text.replacingOccurrences(of: ",", with: ".").replacingOccurrences(of: "×", with: "*")
++            .replacingOccurrences(of: "÷", with: "/").replacingOccurrences(of: "−", with: "-")
++        var parser = Parser(data: Array(normalized))
++        let value = try parser.expression()
++        parser.spaces()
++        guard parser.current == nil else { throw GGPluginFailure.expression }
++        return try number(value)
++    }
++
++    private static func number(_ value: Double) throws -> String {
++        guard value.isFinite else { throw GGPluginFailure.expression }
++        return value == 0 ? "0" : String(format: "%.12g", locale: Locale(identifier: "en_US_POSIX"), value)
++    }
++
++    private struct Unit {
++        let family: Int
++        let scale: Double
++        let offset: Double
++        let label: String
++    }
++    private static let units: [String: Unit] = {
++        var table: [String: Unit] = [:]
++        func add(_ aliases: String, _ family: Int, _ scale: Double, _ offset: Double = 0) {
++            let names = aliases.components(separatedBy: " ")
++            let unit = Unit(family: family, scale: scale, offset: offset, label: names[0])
++            for name in names { table[name.lowercased()] = unit }
++        }
++        add("мм mm", 1, 0.001); add("см cm", 1, 0.01); add("м m", 1, 1); add("км km", 1, 1000)
++        add("in дюйм дюймы", 1, 0.0254); add("ft фут футы", 1, 0.3048); add("mi миля мили", 1, 1609.344)
++        add("г g", 2, 0.001); add("кг kg", 2, 1); add("т t", 2, 1000); add("lb lbs фунт", 2, 0.45359237)
++        add("°C c с °с", 3, 1); add("°F f", 3, 5.0/9.0, -160.0/9.0); add("K к", 3, 1, -273.15)
++        add("сек s sec", 4, 1); add("мин min", 4, 60); add("ч h hr", 4, 3600); add("дн d", 4, 86400)
++        add("мл ml", 5, 0.001); add("л l", 5, 1); add("gal галлон", 5, 3.785411784)
++        add("км/ч km/h kmh", 6, 1); add("м/с m/s", 6, 3.6); add("mph", 6, 1.609344)
++        add("Б b", 7, 1); add("КБ kb", 7, 1000); add("МБ mb", 7, 1e6); add("ГБ gb", 7, 1e9)
++        add("KiB киб", 7, 1024); add("MiB миб", 7, 1048576); add("GiB гиб", 7, 1073741824)
++        return table
++    }()
++
++    static func convert(_ text: String) throws -> String {
++        let fields = text.lowercased().split(whereSeparator: { $0.isWhitespace }).map(String.init)
++        guard fields.count == 3 || (fields.count == 4 && ["to", "в", "→"].contains(fields[2])),
++              let value = Double(fields[0].replacingOccurrences(of: ",", with: ".")), value.isFinite,
++              let a = units[fields[1]], let b = units[fields[fields.count - 1]], a.family == b.family else {
++            throw GGPluginFailure.units
++        }
++        let converted = (value * a.scale + a.offset - b.offset) / b.scale
++        return try number(converted) + " " + b.label
++    }
++
++    private static func zone(_ value: String) -> TimeZone? {
++        let aliases = ["москва":"Europe/Moscow", "мск":"Europe/Moscow", "msk":"Europe/Moscow", "moscow":"Europe/Moscow",
++            "лондон":"Europe/London", "london":"Europe/London", "стамбул":"Europe/Istanbul", "париж":"Europe/Paris",
++            "берлин":"Europe/Berlin", "тбилиси":"Asia/Tbilisi", "дубай":"Asia/Dubai", "бангкок":"Asia/Bangkok",
++            "алматы":"Asia/Almaty", "токио":"Asia/Tokyo", "пекин":"Asia/Shanghai", "минск":"Europe/Minsk",
++            "нью-йорк":"America/New_York", "nyc":"America/New_York", "ла":"America/Los_Angeles", "utc":"UTC"]
++        return TimeZone(identifier: aliases[value.lowercased()] ?? value)
++    }
++
++    static func time(_ text: String, today: Date = Date()) throws -> String {
++        let fields = text.split(whereSeparator: { $0.isWhitespace }).map(String.init)
++        guard fields.count == 3, let source = zone(fields[1]), let target = zone(fields[2]) else { throw GGPluginFailure.time }
++        let parts = fields[0].split(separator: ":", omittingEmptySubsequences: false)
++        guard parts.count == 2, let hour = Int(parts[0]), let minute = Int(parts[1]),
++              (0...23).contains(hour), (0...59).contains(minute) else { throw GGPluginFailure.time }
++        var calendar = Calendar(identifier: .gregorian)
++        calendar.timeZone = source
++        var components = calendar.dateComponents([.year, .month, .day], from: today)
++        components.hour = hour
++        components.minute = minute
++        guard let date = calendar.date(from: components), calendar.component(.hour, from: date) == hour,
++              calendar.component(.minute, from: date) == minute else { throw GGPluginFailure.time }
++        let formatter = DateFormatter()
++        formatter.locale = Locale(identifier: "ru_RU")
++        formatter.timeZone = target
++        formatter.dateFormat = "HH:mm · dd.MM"
++        return formatter.string(from: date) + " · " + fields[2]
++    }
++}
+diff --git a/Ghostgram/Features/Messages/Sources/Plugins/GGPluginModel.swift b/Ghostgram/Features/Messages/Sources/Plugins/GGPluginModel.swift
+new file mode 100644
+--- /dev/null
++++ b/Ghostgram/Features/Messages/Sources/Plugins/GGPluginModel.swift
+@@ -0,0 +1,157 @@
++import Foundation
++import SwiftUI
++import UIKit
++import UniformTypeIdentifiers
++
++struct GGPluginAppearanceOption: Identifiable {
++    let title: String
++    var current: Bool
++    let change: (Bool) -> Void
++    var id: String { title }
++}
++
++@available(iOS 15.0, *)
++@MainActor final class GGPluginModel: ObservableObject {
++    enum Panel: Identifiable {
++        case review(GGTextPlugin)
++        case editor(GGTextPlugin?)
++        case share(URL)
++        var id: String {
++            switch self {
++            case let .review(item): return "review_" + item.id
++            case let .editor(item): return "edit_" + (item?.id ?? "new")
++            case let .share(url): return url.absoluteString
++            }
++        }
++    }
++    let account: Int64
++    let input: GGPluginInput?
++    private let allowed: () -> Bool
++    @Published var invalidated = false
++    @Published var prefs: GGPluginPreferences
++    @Published var options: [GGPluginAppearanceOption]
++    @Published var result: (name: String, text: String)?
++    @Published var notice: String?
++    @Published var panel: Panel?
++    @Published var busy = false
++    @Published var copied = false
++    var close: (() -> Void)?
++    var cleanup: (() -> Void)?
++    private var exported: URL?
++
++    init(key: Int64, input: GGPluginInput?, options: [GGPluginAppearanceOption], allowed: @escaping () -> Bool) {
++        self.account = key
++        self.input = input
++        self.options = options
++        self.allowed = allowed
++        self.prefs = GGPluginRegistry.shared.state(key)
++    }
++
++    deinit {
++        cleanup?()
++        if let exported { try? FileManager.default.removeItem(at: exported) }
++    }
++
++    var available: Bool { !invalidated && allowed() }
++    var accent: Color { Self.tint(prefs.color) }
++
++    static func tint(_ id: String) -> Color {
++        switch id {
++        case "violet": return .purple
++        case "mint": return .teal
++        case "orange": return .orange
++        default: return .blue
++        }
++    }
++
++    @discardableResult func change(_ edit: (inout GGPluginPreferences) throws -> Void) -> Bool {
++        guard available else { return false }
++        do {
++            var next = GGPluginRegistry.shared.state(account)
++            try edit(&next)
++            try GGPluginRegistry.shared.save(next, for: account)
++            prefs = next
++            return true
++        } catch {
++            notice = error.localizedDescription
++            return false
++        }
++    }
++
++    func binding<T>(_ field: WritableKeyPath<GGPluginPreferences, T>) -> Binding<T> {
++        Binding(get: { self.prefs[keyPath: field] }, set: { value in
++            self.change { $0[keyPath: field] = value }
++        })
++    }
++
++    func enabled(_ plugin: GGTextPlugin) -> Binding<Bool> {
++        Binding(get: { !self.prefs.disabled.contains(plugin.id) }, set: { value in
++            self.change {
++                if value { $0.disabled.remove(plugin.id) }
++                else { $0.disabled.insert(plugin.id) }
++            }
++        })
++    }
++
++    func pin(_ plugin: GGTextPlugin) -> Binding<Bool> {
++        Binding(get: { self.prefs.pinned.contains(plugin.id) }, set: { value in
++            self.change {
++                if $0.pinned.contains(plugin.id) != value { $0.togglePin(plugin.id) }
++            }
++        })
++    }
++
++    func apply(_ plugin: GGTextPlugin) {
++        guard available, let input, prefs.active.contains(plugin) else { return }
++        do {
++            result = (plugin.name, try plugin.run(input))
++            copied = false
++            notice = nil
++        } catch { notice = error.localizedDescription }
++    }
++
++    func copyResult() {
++        guard available, let result else { return }
++        UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier: result.text]],
++            options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(120)])
++        copied = true
++    }
++
++    func load(_ file: URL, name: String) {
++        guard available, !busy else { return }
++        busy = true
++        notice = nil
++        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
++            let result = Result { try GGPluginImport.read(file, name: name) }
++            DispatchQueue.main.async { [weak self] in
++                guard let self, self.available else { return }
++                self.busy = false
++                switch result {
++                case let .success(plugin): self.panel = .review(plugin)
++                case let .failure(error): self.notice = error.localizedDescription
++                }
++            }
++        }
++    }
++
++    func export(_ plugin: GGTextPlugin) {
++        guard available else { return }
++        do {
++            removeExport()
++            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("gg-export-" + UUID().uuidString, isDirectory: true)
++            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
++            exported = directory
++            let url = directory.appendingPathComponent(plugin.id + ".ggplugin")
++            try GGPluginImport.export(plugin).write(to: url, options: .atomic)
++            panel = .share(url)
++        } catch {
++            removeExport()
++            notice = error.localizedDescription
++        }
++    }
++
++    func removeExport() {
++        if let exported { try? FileManager.default.removeItem(at: exported) }
++        exported = nil
++    }
++}
+diff --git a/Ghostgram/Features/Messages/Sources/Plugins/GGPluginRegistry.swift b/Ghostgram/Features/Messages/Sources/Plugins/GGPluginRegistry.swift
+new file mode 100644
+--- /dev/null
++++ b/Ghostgram/Features/Messages/Sources/Plugins/GGPluginRegistry.swift
+@@ -0,0 +1,124 @@
++import Foundation
++
++struct GGPluginPreferences: Codable, Equatable {
++    var enabled = true
++    var commands = true
++    var menuOnTop = false
++    var compact = false
++    var color = "blue"
++    var disabled = Set<String>()
++    var pinned: [String] = []
++    var installed: [GGTextPlugin] = []
++
++    var all: [GGTextPlugin] { GGTextPlugin.defaults + installed }
++    var active: [GGTextPlugin] {
++        guard enabled else { return [] }
++        return all.filter { !disabled.contains($0.id) }
++    }
++
++    mutating func install(_ plugin: GGTextPlugin, replacing: String? = nil) throws {
++        try plugin.validate()
++        let target = replacing.flatMap { key in installed.firstIndex { $0.id == key } }
++        if let key = replacing, key != plugin.id || target == nil { throw GGPluginFailure.invalid }
++        guard !all.contains(where: {
++            $0.id != replacing && ($0.id.lowercased() == plugin.id.lowercased() || $0.command == plugin.command)
++        }) else { throw GGPluginFailure.duplicate }
++        if let target {
++            installed[target] = plugin
++        } else {
++            guard installed.count < 40 else { throw GGPluginFailure.limit }
++            installed.append(plugin)
++            disabled.remove(plugin.id)
++        }
++    }
++
++    mutating func togglePin(_ id: String) {
++        if pinned.contains(id) { pinned.removeAll { $0 == id } }
++        else if pinned.count < 2 && all.contains(where: { $0.id == id }) { pinned.append(id) }
++    }
++
++    mutating func uninstall(_ id: String) {
++        guard installed.contains(where: { $0.id == id }) else { return }
++        disabled.remove(id)
++        pinned.removeAll { $0 == id }
++        installed.removeAll { $0.id == id }
++    }
++
++    enum Event: Equatable {
++        case ignore
++        case manager
++        case draft(String)
++        case problem(String)
++    }
++
++    func intercept(_ value: String) -> Event {
++        guard value.first == "." else { return .ignore }
++        let command = String(value.prefix(while: { !$0.isWhitespace })).lowercased()
++        let rest = String(value.dropFirst(command.count)).trimmingCharacters(in: .whitespacesAndNewlines)
++        if command == ".plugins" && rest.isEmpty { return .manager }
++        guard enabled, commands, let plugin = all.first(where: { $0.command == command }) else { return .ignore }
++        guard !disabled.contains(plugin.id) else { return .problem(GGPluginFailure.disabled.localizedDescription) }
++        guard !rest.isEmpty || (plugin.steps.first?.kind == .template && plugin.steps.first?.text?.contains("{text}") == false) else {
++            return .problem("Пример команды\n" + plugin.example)
++        }
++        do {
++            let output = try plugin.run(GGPluginInput(text: rest))
++            if output == value { return .problem("Результат совпадает с командой. Измени шаблон.") }
++            return .draft(output)
++        } catch { return .problem(error.localizedDescription) }
++    }
++
++    func check() throws {
++        guard ["blue", "mint", "violet", "orange"].contains(color), pinned.count <= 2,
++              Set(pinned).count == pinned.count, Set(pinned).isSubset(of: Set(all.map(\.id))),
++              disabled.isSubset(of: Set(all.map(\.id))) else { throw GGPluginFailure.invalid }
++        var clean = GGPluginPreferences()
++        for plugin in installed { try clean.install(plugin) }
++    }
++}
++
++final class GGPluginRegistry {
++    static let shared = GGPluginRegistry()
++    private let defaults: UserDefaults
++    private let lock = NSLock()
++    private var cache: [Int64: GGPluginPreferences] = [:]
++    private var deleted = Set<Int64>()
++    private func key(_ id: Int64) -> String { "gg.extera.plugins.v1." + String(id) }
++
++    init(defaults: UserDefaults = .standard) { self.defaults = defaults }
++
++    func state(_ id: Int64) -> GGPluginPreferences {
++        lock.lock()
++        defer { lock.unlock() }
++        if let state = cache[id] { return state }
++        if deleted.contains(id) { return GGPluginPreferences(enabled: false) }
++        var state = GGPluginPreferences()
++        if let data = defaults.data(forKey: key(id)) {
++            if data.count <= 240 * 1024, let decoded = try? JSONDecoder().decode(GGPluginPreferences.self, from: data),
++               (try? decoded.check()) != nil {
++                state = decoded
++            } else { state.enabled = false }
++        }
++        cache[id] = state
++        return state
++    }
++
++    func save(_ state: GGPluginPreferences, for id: Int64) throws {
++        try state.check()
++        let data = try JSONEncoder().encode(state)
++        guard data.count <= 240 * 1024 else { throw GGPluginFailure.storage }
++        lock.lock()
++        defer { lock.unlock() }
++        guard !deleted.contains(id) else { throw GGPluginFailure.storage }
++        defaults.set(data, forKey: key(id))
++        cache[id] = state
++    }
++
++    func erase(_ id: Int64) {
++        lock.lock()
++        defer { lock.unlock() }
++        deleted.insert(id)
++        cache[id] = nil
++        defaults.removeObject(forKey: key(id))
++    }
++}
+diff --git a/Ghostgram/Features/Messages/Sources/Plugins/GGPluginRoot.swift b/Ghostgram/Features/Messages/Sources/Plugins/GGPluginRoot.swift
+new file mode 100644
+--- /dev/null
++++ b/Ghostgram/Features/Messages/Sources/Plugins/GGPluginRoot.swift
+@@ -0,0 +1,247 @@
++import Foundation
++import SwiftUI
++import UIKit
++import UniformTypeIdentifiers
++
++@available(iOS 15.0, *)
++struct GGPluginRoot: View {
++    @ObservedObject var model: GGPluginModel
++    @State private var manage = false
++    @State private var importing = false
++
++    var body: some View {
++        NavigationView {
++            Group {
++                if !model.available {
++                    Text("Выбранный чат недоступен")
++                } else if model.input != nil && !manage {
++                    actions
++                } else {
++                    manager
++                }
++            }
++            .navigationTitle(manage || model.input == nil ? "Плагины" : "Действия")
++            .navigationBarTitleDisplayMode(.inline)
++            .toolbar {
++                ToolbarItem(placement: .cancellationAction) {
++                    if model.input != nil {
++                        Button(action: {
++                            model.notice = nil
++                            model.result = nil
++                            manage.toggle()
++                        }) {
++                            Image(systemName: manage ? "chevron.left" : "slider.horizontal.3")
++                        }.accessibilityLabel(manage ? "К действиям" : "Настроить")
++                    }
++                }
++                ToolbarItem(placement: .confirmationAction) {
++                    Button("Готово") { model.close?() }
++                }
++            }
++        }
++        .navigationViewStyle(.stack)
++        .fileImporter(isPresented: $importing, allowedContentTypes: [.data], allowsMultipleSelection: false) { result in
++            DispatchQueue.main.async {
++                switch result {
++                case let .success(urls):
++                    if let url = urls.first { model.load(url, name: url.lastPathComponent) }
++                case let .failure(error): model.notice = error.localizedDescription
++                }
++            }
++        }
++        .sheet(item: $model.panel, onDismiss: { model.removeExport() }) { route in
++            switch route {
++            case let .review(plugin): GGPluginInstall(model: model, plugin: plugin).tint(model.accent)
++            case let .editor(plugin): GGPluginEditor(model: model, editing: plugin).tint(model.accent)
++            case let .share(url): GGPluginShare(url: url)
++            }
++        }
++        .tint(model.accent)
++        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
++            if model.input != nil && !importing && model.panel == nil {
++                model.invalidated = true
++                model.close?()
++            }
++        }
++    }
++
++    @ViewBuilder private var notice: some View {
++        if let message = model.notice {
++            Section {
++                HStack(alignment: .top) {
++                    Image(systemName: "info.circle.fill").foregroundColor(model.accent)
++                    Text(message).font(.callout).frame(maxWidth: .infinity, alignment: .leading)
++                    Button(action: { model.notice = nil }) {
++                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
++                    }.buttonStyle(.plain).accessibilityLabel("Закрыть")
++                }
++            }
++        }
++    }
++
++    private var actions: some View {
++        List {
++            notice
++            if let output = model.result {
++                Section {
++                    Text(output.text).textSelection(.enabled)
++                    Button(action: { model.copyResult() }) {
++                        Label(model.copied ? "Скопировано" : "Скопировать", systemImage: model.copied ? "checkmark" : "doc.on.doc")
++                    }
++                    Button("К другим действиям") { model.result = nil }
++                } header: { Text(output.name) } footer: {
++                    Text("Копия доступна на этом устройстве две минуты.")
++                }
++            } else if let input = model.input {
++                Section {
++                    VStack(alignment: .leading, spacing: 5) {
++                        Text(input.author).font(.subheadline.weight(.semibold)).foregroundColor(model.accent)
++                        Text(input.text).lineLimit(4).font(.callout)
++                    }.padding(.vertical, 3)
++                } header: { Text("Выбрано в чате") }
++                if model.prefs.active.isEmpty {
++                    Button("Включить плагины") { manage = true }
++                } else {
++                    let pinned = model.prefs.pinned
++                    let active = model.prefs.active
++                    let first = pinned.compactMap { key in active.first { $0.id == key } }
++                    if !first.isEmpty { actionGroup("Закреплены", first) }
++                    actionGroup("Действия с текстом", active.filter { !pinned.contains($0.id) })
++                }
++            }
++        }.listStyle(.insetGrouped)
++    }
++
++    private func actionGroup(_ title: String, _ plugins: [GGTextPlugin]) -> some View {
++        Section {
++            ForEach(plugins) { item in
++                Button(action: { model.apply(item) }) {
++                    HStack {
++                        pluginLabel(item)
++                        Spacer()
++                        Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
++                    }.contentShape(Rectangle())
++                }.buttonStyle(.plain)
++            }
++        } header: { Text(title) }
++    }
++
++    private var manager: some View {
++        List {
++            notice
++            Section {
++                HStack(spacing: 14) {
++                    Image(systemName: "puzzlepiece.extension.fill").font(.title)
++                        .foregroundColor(.white).frame(width: 54, height: 54)
++                        .background(LinearGradient(colors: [model.accent.opacity(0.65), model.accent], startPoint: .topLeading, endPoint: .bottomTrailing),
++                                    in: RoundedRectangle(cornerRadius: 15, style: .continuous))
++                    VStack(alignment: .leading, spacing: 4) {
++                        Text("Мои плагины").font(.headline)
++                        Text("Активно \(model.prefs.active.count) из \(model.prefs.all.count) · На iPhone")
++                            .font(.subheadline).foregroundStyle(.secondary)
++                    }
++                }.padding(.vertical, 6)
++                Toggle("Плагины для этого аккаунта", isOn: model.binding(\.enabled))
++                Toggle("Команды через точку", isOn: model.binding(\.commands)).disabled(!model.prefs.enabled)
++                NavigationLink(destination: GGPluginAppearance(model: model)) {
++                    Label("Оформление и меню", systemImage: "paintpalette")
++                }
++            } footer: {
++                Text("Зажми сообщение или набери .calc 12*5 в обычном чате. Первое нажатие на отправку подставит 60, второе отправит. Когда команды выключены, текст отправляется как есть. Открыть этот экран можно командой .plugins.")
++            }
++            Section {
++                Button(action: { importing = true }) {
++                    HStack {
++                        Label("Установить из файла", systemImage: "square.and.arrow.down")
++                        if model.busy { Spacer(); ProgressView() }
++                    }
++                }.disabled(model.busy)
++                Button(action: { model.panel = .editor(nil) }) {
++                    Label("Создать свою команду", systemImage: "plus.circle")
++                }
++            } footer: {
++                Text("Поддерживаются .ggplugin и простые команды exteraGram из .plugin. Перед установкой можно проверить все действия.")
++            }
++            if !model.prefs.installed.isEmpty { collection("Установленные", model.prefs.installed) }
++            collection("Встроенные", GGTextPlugin.defaults)
++        }
++        .listStyle(.insetGrouped)
++    }
++
++    private func collection(_ title: String, _ plugins: [GGTextPlugin]) -> some View {
++        Section {
++            ForEach(plugins) { item in
++                NavigationLink(destination: GGPluginDetail(model: model, id: item.id)) {
++                    HStack {
++                        pluginLabel(item)
++                        Spacer()
++                        if model.prefs.pinned.contains(item.id) {
++                            Image(systemName: "pin.fill").font(.caption).foregroundColor(model.accent)
++                        }
++                        if model.prefs.disabled.contains(item.id) {
++                            Text("Выкл.").font(.caption).foregroundStyle(.secondary)
++                        }
++                    }
++                }
++            }
++        } header: { Text(title) }
++    }
++
++    private func pluginLabel(_ item: GGTextPlugin) -> some View {
++        HStack(spacing: 12) {
++            Image(systemName: item.icon).font(.body.weight(.medium)).foregroundColor(model.accent)
++                .frame(width: 32, height: 32)
++                .background(model.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
++            VStack(alignment: .leading, spacing: 3) {
++                Text(item.name).foregroundStyle(.primary)
++                if !model.prefs.compact {
++                    Text(item.command).font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
++                }
++            }
++        }.padding(.vertical, model.prefs.compact ? 0 : 4)
++    }
++}
++
++@available(iOS 15.0, *)
++private struct GGPluginAppearance: View {
++    @ObservedObject var model: GGPluginModel
++    private let colors = ["blue", "mint", "violet", "orange"]
++    private let names = ["Синий", "Бирюзовый", "Фиолетовый", "Оранжевый"]
++
++    var body: some View {
++        List {
++            Section {
++                HStack {
++                    ForEach(colors.indices, id: \.self) { i in
++                        Button(action: { model.change { $0.color = colors[i] } }) {
++                            Circle().fill(GGPluginModel.tint(colors[i])).frame(width: 36, height: 36)
++                                .overlay(Group {
++                                    if colors[i] == model.prefs.color {
++                                        Image(systemName: "checkmark").foregroundColor(.white).font(.body.bold())
++                                    }
++                                })
++                                .frame(maxWidth: .infinity, minHeight: 44)
++                        }.buttonStyle(.plain).accessibilityLabel(names[i])
++                    }
++                }
++                Toggle("Компактный список", isOn: model.binding(\.compact))
++                Toggle("Плагины в начале меню", isOn: model.binding(\.menuOnTop))
++            } header: { Text("Плагины этого аккаунта") } footer: {
++                Text("Чтобы закрепить до двух действий прямо в меню сообщения, открой нужный плагин.")
++            }
++            Section {
++                ForEach(model.options.indices, id: \.self) { index in
++                    Toggle(model.options[index].title, isOn: Binding(get: {
++                        model.options[index].current
++                    }, set: { value in
++                        guard model.available else { return }
++                        model.options[index].current = value
++                        model.options[index].change(value)
++                    }))
++                }
++            } header: { Text("Чаты всех аккаунтов") } footer: {
++                Text("Эти настройки общие с разделом оформления Ghostgram. Для обновления уже открытого чата может потребоваться открыть его заново.")
++            }
++        }.navigationTitle("Оформление").navigationBarTitleDisplayMode(.inline)
++    }
++}
 diff --git a/Ghostgram/Features/Music/BUILD b/Ghostgram/Features/Music/BUILD
 new file mode 100644
 --- /dev/null

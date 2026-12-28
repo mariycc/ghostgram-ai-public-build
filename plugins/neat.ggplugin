@@ -1,0 +1,15 @@
+{
+  "format": 1,
+  "id": "neat_copy",
+  "name": "Чистая копия",
+  "command": ".neat",
+  "author": "Ghostgram",
+  "version": "1.0",
+  "steps": [
+    {"kind":"antiZalgo"},
+    {"kind":"tidy"},
+    {"kind":"replace", "from":"...", "to":"…"},
+    {"kind":"replace", "from":" -- ", "to":" — "},
+    {"kind":"template","text":"«{text}»"}
+  ]
+}
