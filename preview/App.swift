@@ -1,16 +1,25 @@
 import SwiftUI
+import UIKit
 
-@main
-struct GhostgramPluginPreview: App {
-    @StateObject private var model: GGPluginModel
-    private let screen: String
+@MainActor
+final class GGPreviewCoordinator: ObservableObject {
+    @Published var model: GGPluginModel
+    @Published var screen: String
+    private let automatic: Bool
+    private var running = false
 
     init() {
         let args = CommandLine.arguments
-        let screen = args.firstIndex(of: "--screen").flatMap { index in
+        let requested = args.firstIndex(of: "--screen").flatMap { index in
             index + 1 < args.count ? args[index + 1] : nil
         } ?? "manager"
+        let screen = requested == "all" ? "manager" : requested
+        self.automatic = requested == "all"
         self.screen = screen
+        self.model = Self.makeModel(screen)
+    }
+
+    private static func makeModel(_ screen: String) -> GGPluginModel {
         var prefs = GGPluginPreferences()
         prefs.pinned = ["gg_calc", "gg_cleanLinks"]
         prefs.color = "blue"
@@ -37,8 +46,41 @@ struct GhostgramPluginPreview: App {
         ]
         let model = GGPluginModel(key: 160019, input: input, options: options, allowed: { true })
         if screen == "result", let calc = prefs.active.first(where: { $0.command == ".calc" }) { model.apply(calc) }
-        _model = StateObject(wrappedValue: model)
+        return model
     }
+
+    func captureAll() async {
+        guard automatic, !running else { return }
+        running = true
+        let directory = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        do {
+            for name in ["manager", "actions", "appearance", "editor", "result"] {
+                screen = name
+                model = Self.makeModel(name)
+                try await Task.sleep(nanoseconds: 8_000_000_000)
+                guard let window = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+                    .flatMap({ $0.windows }).first(where: { $0.isKeyWindow }) else {
+                    throw NSError(domain: "GGPreview", code: 1, userInfo: [NSLocalizedDescriptionKey: "No active preview window"])
+                }
+                var drawn = false
+                let picture = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in
+                    drawn = window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+                }
+                guard drawn, let png = picture.pngData() else {
+                    throw NSError(domain: "GGPreview", code: 2, userInfo: [NSLocalizedDescriptionKey: "Preview window did not render"])
+                }
+                try png.write(to: directory.appendingPathComponent(name + ".png"), options: .atomic)
+            }
+            try Data("complete".utf8).write(to: directory.appendingPathComponent("complete.txt"), options: .atomic)
+        } catch {
+            try? Data(error.localizedDescription.utf8).write(to: directory.appendingPathComponent("error.txt"), options: .atomic)
+        }
+    }
+}
+
+@main
+struct GhostgramPluginPreview: App {
+    @StateObject private var coordinator = GGPreviewCoordinator()
 
     var body: some Scene {
         WindowGroup {
@@ -48,19 +90,21 @@ struct GhostgramPluginPreview: App {
             }.preferredColorScheme(.dark)
             .sheet(isPresented: .constant(true)) {
                 Group {
-                    if screen == "appearance" {
-                        NavigationView { GGPluginAppearance(model: model) }.navigationViewStyle(.stack)
-                    } else if screen == "editor" {
-                        GGPluginEditor(model: model, editing: nil)
+                    if coordinator.screen == "appearance" {
+                        NavigationView { GGPluginAppearance(model: coordinator.model) }.navigationViewStyle(.stack)
+                    } else if coordinator.screen == "editor" {
+                        GGPluginEditor(model: coordinator.model, editing: nil)
                     } else {
-                        GGPluginRoot(model: model)
+                        GGPluginRoot(model: coordinator.model)
                     }
                 }
-                .tint(model.accent)
+                .id(coordinator.screen)
+                .tint(coordinator.model.accent)
                 .preferredColorScheme(.dark)
                 .presentationDetents([.large])
                 .presentationDragIndicator(.visible)
             }
+            .task { await coordinator.captureAll() }
         }
     }
 }

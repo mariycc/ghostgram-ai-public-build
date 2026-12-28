@@ -21,9 +21,9 @@ def run(*args, **kw):
     timeout = kw.pop("timeout", 75)
     return subprocess.run(args, check=True, timeout=timeout, **kw)
 
-def capture(*args):
+def capture(*args, timeout=90):
     print("Reading", " ".join(args), flush=True)
-    return subprocess.check_output(args, text=True, timeout=60)
+    return subprocess.check_output(args, text=True, timeout=timeout)
 
 sdk = capture("xcrun", "--sdk", "iphonesimulator", "--show-sdk-path").strip()
 architecture = capture("uname", "-m").strip()
@@ -68,17 +68,27 @@ for entry in sorted(available,key=lambda r:tuple(map(int,re.findall(r"\d+",r.get
 else: raise RuntimeError("No installed iOS runtime supports iPhone 16")
 device={"name":"iPhone 16"}
 manifest.update(device=device["name"],runtime=runtime,udid=udid)
-booted = capture("xcrun","simctl","list","devices","booted","--json")
-if udid not in booted: run("xcrun","simctl","boot",udid)
-run("xcrun","simctl","bootstatus",udid,"-b",timeout=240)
-run("xcrun","simctl","ui",udid,"appearance","dark")
-run("xcrun","simctl","status_bar",udid,"override","--time","9:41","--dataNetwork","wifi",
-    "--wifiMode","active","--wifiBars","3","--batteryState","charged","--batteryLevel","100")
-run("xcrun","simctl","install",udid,str(app))
+run("xcrun","simctl","boot",udid,timeout=120)
+developer = Path(capture("xcode-select","-p"))
+simulator = developer / "Applications/Simulator.app"
+if simulator.exists():
+    run("open",str(simulator),"--args","-CurrentDeviceUDID",udid,timeout=30)
+run("xcrun","simctl","bootstatus",udid,"-b",timeout=360)
+run("xcrun","simctl","install",udid,str(app),timeout=120)
+data=Path(capture("xcrun","simctl","get_app_container",udid,identifier,"data",timeout=120).strip())/"Documents"
+run("xcrun","simctl","launch","--terminate-running-process",udid,identifier,"--screen","all",timeout=120)
+deadline=time.monotonic()+240
+while time.monotonic()<deadline:
+    if (data/"error.txt").exists():
+        raise RuntimeError((data/"error.txt").read_text())
+    if (data/"complete.txt").exists(): break
+    time.sleep(2)
+else: raise RuntimeError("Preview app did not finish its captures")
 for screen in ["manager","actions","appearance","editor","result"]:
-    run("xcrun","simctl","launch","--terminate-running-process",udid,identifier,"--screen",screen)
-    time.sleep(4)
-    run("xcrun","simctl","io",udid,"screenshot",str(stage/(screen+".png")))
+    target=stage/(screen+".png")
+    shutil.copyfile(data/(screen+".png"),target)
+    assert target.read_bytes()[:8]==b"\x89PNG\r\n\x1a\n"
     print("Captured",screen,flush=True)
+manifest["capture_method"]="UIWindow.drawHierarchy on the real simulator"
 (stage/"manifest.json").write_text(json.dumps(manifest,indent=2)+"\n",encoding="utf-8")
 print("All screenshots captured from compiled SwiftUI views.",flush=True)
