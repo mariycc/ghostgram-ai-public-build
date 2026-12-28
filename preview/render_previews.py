@@ -16,10 +16,13 @@ app = stage / "GhostgramPreview.app"
 app.mkdir(exist_ok=True)
 
 def run(*args, **kw):
-    return subprocess.run(args, check=True, **kw)
+    print("Running", " ".join(args), flush=True)
+    timeout = kw.pop("timeout", 75)
+    return subprocess.run(args, check=True, timeout=timeout, **kw)
 
 def capture(*args):
-    return subprocess.check_output(args, text=True)
+    print("Reading", " ".join(args), flush=True)
+    return subprocess.check_output(args, text=True, timeout=60)
 
 sdk = capture("xcrun", "--sdk", "iphonesimulator", "--show-sdk-path").strip()
 architecture = capture("uname", "-m").strip()
@@ -48,25 +51,16 @@ info = {
 (app/"Info.plist").write_bytes(plistlib.dumps(info))
 shutil.copytree(root/"plugins",app/"plugins",dirs_exist_ok=True)
 run("codesign","--force","--sign","-",str(app))
-devices = json.loads(capture("xcrun","simctl","list","devices","available","--json"))["devices"]
-candidates = [(runtime,device) for runtime,rows in devices.items() for device in rows if device["name"] == "iPhone 16"]
-if not candidates:
-    candidates = [(runtime,device) for runtime,rows in devices.items() for device in rows
-                  if "iPhone" in device["name"] and "Pro" not in device["name"] and "Plus" not in device["name"]]
-if candidates:
-    runtime, device = sorted(candidates, key=lambda row: row[0])[-1]
-    udid = device["udid"]
-else:
-    types=json.loads(capture("xcrun","simctl","list","devicetypes","--json"))["devicetypes"]
-    dtype=next(t["identifier"] for t in types if t["name"]=="iPhone 16")
-    runtimes=json.loads(capture("xcrun","simctl","list","runtimes","--json"))["runtimes"]
-    runtime=sorted(r["identifier"] for r in runtimes if r.get("isAvailable") and "iOS" in r["name"])[-1]
-    udid=capture("xcrun","simctl","create","Ghostgram Preview iPhone",dtype,runtime).strip()
-    device={"name":"iPhone 16"}
+types=json.loads(capture("xcrun","simctl","list","devicetypes","--json"))["devicetypes"]
+dtype=next(t["identifier"] for t in types if t["name"]=="iPhone 16")
+runtimes=json.loads(capture("xcrun","simctl","list","runtimes","--json"))["runtimes"]
+runtime=sorted(r["identifier"] for r in runtimes if r.get("isAvailable") and "iOS" in r["name"])[-1]
+udid=capture("xcrun","simctl","create","Ghostgram Preview iPhone",dtype,runtime).strip()
+device={"name":"iPhone 16"}
 manifest.update(device=device["name"],runtime=runtime,udid=udid)
 booted = capture("xcrun","simctl","list","devices","booted","--json")
 if udid not in booted: run("xcrun","simctl","boot",udid)
-run("xcrun","simctl","bootstatus",udid,"-b")
+run("xcrun","simctl","bootstatus",udid,"-b",timeout=240)
 run("xcrun","simctl","ui",udid,"appearance","dark")
 run("xcrun","simctl","status_bar",udid,"override","--time","9:41","--dataNetwork","wifi",
     "--wifiMode","active","--wifiBars","3","--batteryState","charged","--batteryLevel","100")
